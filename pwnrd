@@ -1455,6 +1455,32 @@ def menu(repo: Path, args) -> None:
                     log("no .pwnrd.bak on the device", "warn")
             with_ssh(fn)
 
+        def dump_gestalt() -> None:
+            def fn(ssh: Ssh) -> None:
+                plist = gestalt_read(ssh)
+                out = DESKTOP_DEFAULT / "MobileGestalt.plist"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(plistlib.dumps(plist, fmt=plistlib.FMT_BINARY))
+                log(f"saved the phone's MobileGestalt.plist -> {out}", "ok")
+            with_ssh(fn)
+
+        def apply_gestalt_file() -> None:
+            path = _prompt("path to a MobileGestalt.plist (empty cancels): ")
+            if not path:
+                return
+            src = Path(path).expanduser()
+
+            def fn(ssh: Ssh) -> None:
+                try:
+                    parsed = plistlib.loads(src.read_bytes())
+                except Exception as exc:
+                    raise ToolError(f"invalid plist {src}: {exc}") from exc
+                if not isinstance(parsed, dict) or \
+                        not isinstance(parsed.get("CacheExtra"), dict):
+                    raise ToolError("that plist has no CacheExtra dictionary")
+                gestalt_write(ssh, parsed)
+            with_ssh(fn)
+
         _submenu("MobileGestalt", [
             ("Dynamic Island: enable", enable_di),
             ("Dynamic Island: disable", disable_di),
@@ -1463,6 +1489,8 @@ def menu(repo: Path, args) -> None:
             ("Spoof the device model (ProductType)", spoof_model),
             ("Set a custom CacheExtra key", custom_key),
             ("Show current values", show_values),
+            ("Dump MobileGestalt.plist to the Desktop", dump_gestalt),
+            ("Apply a MobileGestalt.plist from the Mac", apply_gestalt_file),
             ("Restore the MobileGestalt backup", restore_backup),
         ])
 
@@ -1612,7 +1640,7 @@ def doctor(repo: Path) -> None:
         log("device: not connected", "warn")
 
     print()
-    log("next: pwnrd   (one command: waits for pwned DFU, then does everything)", "info")
+    log("next: pwnrd (menu) or pwnrd run (one command: waits for pwned DFU, then does everything)", "info")
 
 
 # ---------------------------------------------------------------------------
@@ -1623,16 +1651,17 @@ MANUAL = f"""
 {APP} {VERSION} ({CODENAME}) — HOW IT WORKS / STEP-BY-STEP
 {'=' * 72}
 
-HOW TO USE (ONE COMMAND)
-  The only thing you do by hand is STEP 1. Then run:
+HOW TO USE
+  The only thing you do by hand is STEP 1 (pwned DFU). Then:
 
-       pwnrd
+       pwnrd            # interactive menu (option 1 deploys everything)
+       pwnrd run        # one command: deploy without the menu
 
-  Type I UNDERSTAND once. pwnrd waits for pwned DFU, then performs STEPS
-  2-7 automatically: detect the installed iOS, pick the ramdisk, stage the
-  matching SEP, boot, unlock + mount Data, install Global.plist, and reboot
-  to iOS. The steps below document exactly what the tool does (for
-  debugging, or if you prefer to do it by hand).
+  Deploy asks you to type I UNDERSTAND once, waits for pwned DFU, then
+  performs STEPS 2-7 automatically: detect the installed iOS, pick the
+  ramdisk, stage the matching SEP, boot, unlock + mount Data, install
+  Global.plist, and reboot to iOS. The steps below document exactly what
+  the tool does (for debugging, or if you prefer to do it by hand).
 
 VERSION DETECTION (automatic)
   pwnrd uses the iOS version actually installed on the iPhone:
@@ -1653,12 +1682,12 @@ VERSION DETECTION (automatic)
   This is what makes a 27.x phone work with a 26.x ramdisk: the ramdisk is
   old, but the SEP matches the phone.
 
-MENU (INTERACTIVE, OPTIONAL)
-       pwnrd menu
+MENU (INTERACTIVE)
+       pwnrd          # or: pwnrd menu
 
   A numbered menu, in the spirit of Legacy iOS Kit but built for this tool:
 
-    1) Deploy everything (same as plain pwnrd)
+    1) Deploy everything (same as pwnrd run)
     2) FeatureFlags
          - apply the iOS 18 UI flags (Global.plist)
          - apply a custom Global.plist
@@ -1670,9 +1699,12 @@ MENU (INTERACTIVE, OPTIONAL)
          - spoof the device model (ProductType)
          - set a custom CacheExtra key
          - show current values
+         - dump MobileGestalt.plist to the Desktop
+         - apply a MobileGestalt.plist from the Mac
          - restore the MobileGestalt backup
     4) Advanced ramdisk
          - mount the partitions automatically
+         - show the APFS volumes/roles
          - mount + open an SSH shell (root@localhost -p 2222 / alpine)
          - open the SSH shell without mounting
          - reboot to iOS
@@ -1905,10 +1937,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog=APP,
         description=f"{APP} {VERSION} ({CODENAME}) — iPhone 11 ramdisk + "
                     "FeatureFlags installer. PRE-ALPHA. READ THE WARNINGS.",
-        epilog="Just run: pwnrd   (the only manual step is pwned DFU). "
-               "Or run: pwnrd menu   (FeatureFlags, MobileGestalt, SSH shell). "
-               "Other commands: doctor, manual, prepare, boot, mount, "
-               "install-flags, reboot.",
+        epilog="Run: pwnrd   (interactive menu: deploy, FeatureFlags, "
+               "MobileGestalt, SSH shell). Or: pwnrd run   (one command; the "
+               "only manual step is pwned DFU). Other commands: doctor, manual, "
+               "prepare, boot, mount, roles, install-flags, reboot.",
     )
     p.add_argument("--version", action="version",
                    version=f"{APP} {VERSION} ({CODENAME})")
@@ -2029,9 +2061,10 @@ def _cmd_reboot(repo: Path, args) -> None:
 
 
 def main(argv: list[str]) -> int:
-    # `pwnrd` with no subcommand (or just flags) runs the whole one-command flow.
+    # Bare `pwnrd` opens the interactive menu. Flags-only still runs the
+    # one-command deploy (e.g. `pwnrd --yes`), and `pwnrd run` does it too.
     if not argv:
-        argv = ["deploy"]
+        argv = ["menu"]
     elif argv[0].startswith("-") and argv[0] not in ("-h", "--help", "--version"):
         argv = ["deploy"] + argv
 

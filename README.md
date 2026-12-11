@@ -115,17 +115,18 @@ No third-party Python packages are used.
 
 ---
 
-## Quick start — one command
+## Quick start
 
-The **only** manual step is pwned DFU. Then run the tool and walk away:
+The **only** manual step is pwned DFU. Bare `./pwnrd` opens the interactive
+menu; to run the whole flow in one command:
 
 ```sh
-./pwnrd
+./pwnrd run
 ```
 
-It prints the warning, asks you to type `I UNDERSTAND` once, works out which
-iOS the phone runs (see below), then **waits for pwned DFU** (polling
-`irecovery`). After that it does everything by itself:
+The one-command flow prints the warning, asks you to type `I UNDERSTAND`
+once, works out which iOS the phone runs (see below), then **waits for pwned
+DFU** (polling `irecovery`). After that it does everything by itself:
 
 1. picks the ramdisk: **26.6.2** if the phone is on 26.6.2+, otherwise **26.0**
    (built on demand),
@@ -161,7 +162,8 @@ So the full procedure is:
 1. Connect the RP2350 + iPhone 11.
 2. Enter DFU (Power + Volume Down, ~10 s) and run your usbliter8 pwn until
    `PWND: usbliter8`.
-3. Run `./pwnrd` and type `I UNDERSTAND`.
+3. Run `./pwnrd run` and type `I UNDERSTAND` (or run `./pwnrd` and pick
+   option 1).
 
 If you enter pwned DFU **before** running the tool, it starts immediately. If
 you run the tool first, it waits for you. `--wait-timeout SECONDS` changes the
@@ -177,9 +179,10 @@ Optional helpers:
 
 ## Interactive menu
 
-`./pwnrd menu` (aliases `interactive`, `ui`) opens a numbered menu in the
-spirit of Legacy iOS Kit, tailored to this tool. Every device action mounts the
-partitions by itself, so there are no manual mount steps:
+`./pwnrd` (no argument) or `./pwnrd menu` (aliases `interactive`, `ui`) opens a
+numbered menu in the spirit of Legacy iOS Kit, tailored to this tool. Every
+device action mounts the partitions by itself, so there are no manual mount
+steps:
 
 ```
   1) Deploy everything (boot ramdisk, apply the iOS 18 UI, reboot)
@@ -198,9 +201,9 @@ partitions by itself, so there are no manual mount steps:
 - **MobileGestalt** edits `CacheExtra` in
   `/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`
   (under `/mnt2`): Dynamic Island, Apple Intelligence, device-model spoofing,
-  and arbitrary keys. The first write keeps a `.pwnrd.bak`; the menu can
-  restore it. iOS 26.2+ hardens MobileGestalt, so some edits may not take
-  effect on iOS 27.
+  arbitrary keys, and dumping/applying the whole plist to/from the Mac. The
+  first write keeps a `.pwnrd.bak`; the menu can restore it. iOS 26.2+
+  hardens MobileGestalt, so some edits may not take effect on iOS 27.
 - **Advanced** mounts System/Preboot/xART, unlocks the SEP, mounts `/mnt2`,
   and then drops you into `ssh root@localhost -p 2222` (password `alpine`).
   There are also shell-only and reboot entries.
@@ -209,7 +212,8 @@ Commands:
 
 | Command | What it does |
 |---|---|
-| `pwnrd` (or `pwnrd run` / `go` / `deploy`) | **ONE COMMAND**: detect the iOS → wait for pwned DFU → prepare ramdisk + SEP → boot → mount → install → reboot. |
+| `pwnrd` | Open the interactive menu (same as `pwnrd menu`). |
+| `pwnrd run` (or `go` / `deploy` / `all`) | **ONE COMMAND**: detect the iOS → wait for pwned DFU → prepare ramdisk + SEP → boot → mount → install → reboot. |
 | `pwnrd menu` (or `interactive` / `ui`) | Interactive menu: FeatureFlags, MobileGestalt, advanced SSH shell. |
 | `pwnrd doctor` | Diagnose host tools, repo, bootchains, SEP assets, plist, device. |
 | `pwnrd prepare [--rebuild]` | Detect the installed iOS, build the matching ramdisk + SEP. |
