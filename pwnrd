@@ -753,6 +753,8 @@ class Ssh:
             "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
             "-o", "ConnectTimeout=6",
+            "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=3",
             "-p", str(self.port),
             "root@localhost",
         ]
@@ -1063,7 +1065,9 @@ if [ -f /mnt2/preferences/FeatureFlags/Global.plist ] && \
     echo "PWNRD: backed up existing Global.plist -> Global.plist.bak"
 fi
 
-cat > /mnt2/preferences/FeatureFlags/Global.plist
+cat > /mnt2/preferences/FeatureFlags/Global.plist.pwnrd-tmp
+mv -f /mnt2/preferences/FeatureFlags/Global.plist.pwnrd-tmp \
+      /mnt2/preferences/FeatureFlags/Global.plist
 
 chmod 755 /mnt2/preferences /mnt2/preferences/FeatureFlags 2>/dev/null || true
 chmod 644 /mnt2/preferences/FeatureFlags/Global.plist
@@ -1265,9 +1269,33 @@ def reboot_to_ios(repo: Path, args) -> None:
 # MobileGestalt
 # ---------------------------------------------------------------------------
 
+def read_remote_file(ssh: Ssh, path: str, attempts: int = 3) -> bytes:
+    """Read a file over SSH, retrying if the ramdisk hiccups.
+
+    The 26.6.2 ramdisk on a 27.x Data volume can reset at any moment once
+    /mnt2 is mounted, so a dropped SSH connection is not necessarily fatal.
+    """
+    last: ToolError | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return ssh.run_bytes(f"cat {shlex.quote(path)}", timeout=120)
+        except ToolError as exc:
+            last = exc
+            log(f"read failed (attempt {attempt}/{attempts}): {exc}", "warn")
+            if not ssh.probe():
+                raise ToolError(
+                    "the phone stopped answering SSH while /mnt2 was mounted.\n"
+                    "    This is the known instability of the 26.6.2 ramdisk "
+                    "on a 27.x Data volume.\n"
+                    "    Nothing was written. Re-enter pwned DFU and run pwnrd again."
+                ) from exc
+            time.sleep(2)
+    raise last or ToolError(f"could not read {path}")
+
+
 def gestalt_read(ssh: Ssh) -> dict:
     _ensure_mounted(ssh)
-    raw = ssh.run_bytes(f"cat {shlex.quote(GESTALT_PATH)}", timeout=120)
+    raw = read_remote_file(ssh, GESTALT_PATH)
     try:
         plist = plistlib.loads(raw)
     except Exception as exc:
@@ -1281,9 +1309,18 @@ def gestalt_write(ssh: Ssh, plist: dict) -> None:
     _ensure_mounted(ssh)
     backup = shlex.quote(GESTALT_BACKUP)
     path = shlex.quote(GESTALT_PATH)
+    tmp = shlex.quote(GESTALT_PATH + ".pwnrd.tmp")
     ssh.run(f"[ -f {backup} ] || cp -p {path} {backup}", timeout=60)
     data = plistlib.dumps(plist, fmt=plistlib.FMT_BINARY)
-    ssh.run(f"cat > {path}", input_bytes=data, timeout=120, quiet=True)
+    # Write to a copy and rename it into place, so a reset mid-write cannot
+    # leave a truncated (unbootable) MobileGestalt.plist.
+    try:
+        ssh.run(f"cp -p {path} {tmp}", timeout=60)
+        ssh.run(f"cat > {tmp}", input_bytes=data, timeout=120, quiet=True)
+        ssh.run(f"mv -f {tmp} {path}", timeout=60)
+    except ToolError:
+        ssh.run(f"rm -f {tmp}", check=False, quiet=True)
+        raise
     log(f"MobileGestalt.plist written ({human_size(len(data))}, "
         f"backup: {GESTALT_BACKUP})", "ok")
 
@@ -1321,9 +1358,11 @@ def _prompt(text: str, default: str = "") -> str:
     return answer or default
 
 
-def _clear_screen() -> None:
+def _clear_screen(scrollback: bool = False) -> None:
     if sys.stdout.isatty():
-        sys.stdout.write("\033[2J\033[H")
+        # 3J also wipes the scrollback where the terminal supports it.
+        seq = "\033[2J\033[3J\033[H" if scrollback else "\033[2J\033[H"
+        sys.stdout.write(seq)
         sys.stdout.flush()
 
 
@@ -2133,6 +2172,7 @@ def main(argv: list[str]) -> int:
         return 0
     if sys.platform != "darwin":
         die("this tool requires macOS")
+    _clear_screen(scrollback=True)
     try:
         args.func(args)
     except ToolError as exc:
