@@ -308,6 +308,25 @@ def _validate_target(state: dict, force: bool = False) -> dict:
     return state
 
 
+def ramdisk_ready_hint(repo: Path) -> str | None:
+    """Explain why the SSH ramdisk cannot be reached, or None if it may be."""
+    state = device_state(repo)
+    mode = (state.get("MODE") or "").upper()
+    if mode == "DFU":
+        return ("the phone is in DFU, not in the SSH ramdisk.\n"
+                "    Boot the ramdisk first: pwnrd run, or menu -> 5) Boot the ramdisk")
+    info = usb_ios_info()
+    if info:
+        return (f"the phone is running iOS {info[0]}"
+                + (f" ({info[1]})" if info[1] else "")
+                + ", not the SSH ramdisk.\n"
+                "    Boot the ramdisk first: pwnrd run, or menu -> 5) Boot the ramdisk")
+    if not state:
+        return ("no USB device found.\n"
+                "    Connect the iPhone (and the RP2350 for pwned DFU), then retry")
+    return None
+
+
 WAIT_HELP = """
 [!] THE ONLY MANUAL STEP: get the phone into pwned DFU.
 
@@ -803,6 +822,9 @@ class Ssh:
             log(f"reusing existing SSH tunnel on port {self.port}", "ok")
             self._started = True
             return
+        hint = ramdisk_ready_hint(self.repo)
+        if hint:
+            raise ToolError(hint + "\n    (the SSH tunnel was not started)")
         port = self.port
         while port < self.port + 12 and not _port_free(port):
             port += 1
@@ -827,12 +849,18 @@ class Ssh:
     def wait_ssh(self, timeout: int) -> bool:
         log(f"waiting up to {timeout}s for SSH on 127.0.0.1:{self.port}", "info")
         started = time.time()
+        next_note = 15
         while time.time() - started < timeout:
             if self.probe():
                 log("SSH is up", "ok")
                 return True
             if self.proc and self.proc.poll() is not None:
+                log("iproxy exited before SSH came up", "warn")
                 return False
+            elapsed = int(time.time() - started)
+            if elapsed >= next_note:
+                log(f"still waiting for SSH ({elapsed}s/{timeout}s) ...", "info")
+                next_note += 15
             time.sleep(2)
         return False
 
@@ -1218,6 +1246,21 @@ def _reboot_and_wait(ssh: Ssh) -> None:
     wait_for_ios(ssh)
 
 
+def reboot_to_ios(repo: Path, args) -> None:
+    """Reboot out of the ramdisk, unless the phone is already running iOS."""
+    info = usb_ios_info()
+    if info:
+        log(f"the phone is already running iOS {info[0]}"
+            + (f" ({info[1]})" if info[1] else "") + "; nothing to reboot", "ok")
+        return
+    ssh = Ssh(repo, args.port, connect_timeout=args.ssh_timeout)
+    try:
+        ssh.start()
+        _reboot_and_wait(ssh)
+    finally:
+        ssh.close()
+
+
 # ---------------------------------------------------------------------------
 # MobileGestalt
 # ---------------------------------------------------------------------------
@@ -1278,6 +1321,12 @@ def _prompt(text: str, default: str = "") -> str:
     return answer or default
 
 
+def _clear_screen() -> None:
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[2J\033[H")
+        sys.stdout.flush()
+
+
 def _pause() -> None:
     try:
         input("\npress Enter to continue...")
@@ -1286,7 +1335,11 @@ def _pause() -> None:
 
 
 def _submenu(title: str, items: list) -> None:
+    first = True
     while True:
+        if not first:
+            _clear_screen()
+        first = False
         print()
         print(_c("36", f"== {title} =="))
         for i, (label, _fn) in enumerate(items, 1):
@@ -1506,7 +1559,7 @@ def menu(repo: Path, args) -> None:
             with_ssh(lambda ssh: ssh.shell(), mount=False)
 
         def reboot_action() -> None:
-            with_ssh(_reboot_and_wait, mount=False)
+            reboot_to_ios(repo, args)
 
         _submenu("Advanced ramdisk", [
             ("mount the partitions automatically", mount_only),
@@ -1526,12 +1579,16 @@ def menu(repo: Path, args) -> None:
         "5": (lambda: boot(repo, args.boot_timeout, True,
                            args.wait_timeout, args.force,
                            args.ios_version, args.ios_build), True),
-        "6": (lambda: with_ssh(_reboot_and_wait, mount=False), True),
+        "6": (lambda: reboot_to_ios(repo, args), True),
         "7": (lambda: doctor(repo), True),
         "8": (manual, True),
     }
 
+    first = True
     while True:
+        if not first:
+            _clear_screen()
+        first = False
         print()
         print(_c("35", f"{APP} {VERSION} ({CODENAME})"))
         print("  1) Deploy everything (boot ramdisk, apply the iOS 18 UI, reboot)")

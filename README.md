@@ -219,6 +219,7 @@ Commands:
 | `pwnrd prepare [--rebuild]` | Detect the installed iOS, build the matching ramdisk + SEP. |
 | `pwnrd boot` | Detect the installed iOS, prepare if needed, then boot the ramdisk. |
 | `pwnrd mount` | Wait for SSH, unlock the SEP, mount `/mnt2`. |
+| `pwnrd roles` | List the APFS volumes/roles visible from the ramdisk (no mounting). |
 | `pwnrd install-flags [--global-plist P]` | Write FeatureFlags (auto-mounts if needed). |
 | `pwnrd reboot` | Reboot the phone out of the ramdisk. |
 | `pwnrd manual` | Print the full step-by-step manual. |
@@ -459,6 +460,7 @@ sync; /sbin/reboot
 |---|---|
 | Phone disappears from USB right after `mount_apfs` | Known instability of a 26.x ramdisk against a 27.x Data volume. The phone reset; re-enter pwned DFU, boot, and do mount + install in one pass. |
 | `SSH connection reset` | Ramdisk reset. Re-enter pwned DFU and retry. |
+| Menu action waits for SSH forever | The ramdisk isn't booted. pwnrd now stops early if the phone is in DFU or running iOS; boot the ramdisk first (`pwnrd run` or menu → 5). |
 | `build.sh` says "device must be pwned with usbliter8" | Re-run the usbliter8 pwn flow; `MODE` must be `DFU` and `PWND` must be `usbliter8`. |
 | `mount_apfs` fails on Data | Run the `apfs.util -p` role scan and use the device whose role is exactly `Data`. |
 | `umount /mnt7` says "Resource busy" | Expected. The SEP gigalocker pins xART. |
