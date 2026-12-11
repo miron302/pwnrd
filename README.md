@@ -1,0 +1,450 @@
+# pwnrd — pre-alpha
+
+`pwnrd 0.1.0-dev` is a **developer-preview / early-beta** command line tool that
+boots an SSH ramdisk on an iPhone 11 (`iPhone12,1` / `n104ap` / A13), unlocks
+and mounts the live Data volume, and installs a `FeatureFlags/Global.plist`
+that disables Liquid Glass ("Solarium") to bring back the iOS 18 style UI.
+
+It is a wrapper around the [ICH_A12_plus_Ramdisk](../ICH_A12_plus_Ramdisk)
+toolchain (`build.sh` / `boot.sh` / `tools/darwin/*`).
+
+**One command.** Put the phone in pwned DFU, run `./pwnrd`, and it does the
+rest: download/build the ramdisk, boot it, mount Data, install the flags, and
+reboot to iOS. Nothing else is manual except the typed `I UNDERSTAND` warning.
+
+> **Name:** `pwnrd` = "pwned". Version `0.1.0-dev`, codename `pre-alpha`.
+> This is software you run on a phone you can afford to lose.
+
+---
+
+## ⚠️ READ THIS FIRST — THIS IS DANGEROUS
+
+```
++----------------------------------------------------------------------------+
+|  pwnrd 0.1.0-dev  --  PRE-ALPHA / DEVELOPER PREVIEW / NO WARRANTY          |
++----------------------------------------------------------------------------+
+|                                                                            |
+|  THIS TOOL MODIFIES THE LIVE DATA VOLUME OF AN IPHONE.                     |
+|                                                                            |
+|  * The phone may bootloop, hang, or become unusable.                       |
+|  * UI breakage is EXPECTED: blank Control Center, solid dock, broken       |
+|    sliders, Maps crashes, mixed iOS 18/26/27 elements, etc.                |
+|  * YOU CAN BRICK THE PHONE and lose all of its data.                       |
+|  * The 26.6.2 ramdisk + 27.x Data volume workaround is unstable; the       |
+|    phone can reset while /mnt2 is mounted. Finish in one run.              |
+|                                                                            |
+|  REQUIREMENTS                                                              |
+|    - macOS                                                                 |
+|    - RP2350 board with usbliter8 installed (pwned DFU)                     |
+|    - USB-A -> Lightning cable (recommended)                                |
+|    - A device you own and can restore/erase                                |
+|                                                                            |
+|  THE ONLY MANUAL STEP                                                      |
+|    Put the phone in pwned DFU and run this tool. pwnrd waits for the       |
+|    device, then builds/boots the ramdisk, edits the files and reboots      |
+|    back into iOS by itself.                                                |
+|                                                                            |
+|  If any of that is not OK, press Ctrl-C now.                               |
++----------------------------------------------------------------------------+
+```
+
+* **macOS is required.** `build.sh`, `boot.sh`, `iproxy`, `irecovery`,
+  `sshpass` and the usbliter8 flow are macOS-only.
+* **RP2350 + [usbliter8](https://github.com/prdgmshift/usbliter8) is required.**
+  The phone must be in **pwned DFU** (`MODE: DFU`, `PWND: usbliter8`) for
+  building and booting. A normal DFU device is not enough.
+* This tool does **not** jailbreak, unlock iCloud, or bypass activation.
+  It only writes a preference file to a volume you already unlocked.
+* Keep a backup. Expect to restore with Finder/Apple Devices if it goes wrong.
+
+---
+
+## Why it works (and why it is weird)
+
+* The installed OS on the test device is **iOS 27.0.1 (24A446)**, but the
+  only ramdisk that boots on this A13 is the **iOS 26.6.2 (23G90)** ramdisk.
+* Booting a 26.x ramdisk with the 26.x `RestoreSEP` **cannot unlock the
+  27.x Data volume**: `mount_apfs` on the Data volume resets the phone.
+* The fix: stage the **27.0.1 `RestoreSEP`** into the 26.6.2 bootchain, so
+  `boot.sh` loads it with `irecv -c rsepfirmware` and the runtime SEP
+  firmware loaded from Preboot is the 27.0.1 one.
+* The APFS layout on iOS 27 is `disk1s1 System`, `disk1s2 User`,
+  `disk1s3 xART`, `disk1s6 Preboot`, `disk1s8 Data`. **Data is `disk1s8`,
+  not `disk1s2`.** The tool discovers roles with `apfs.util -p` instead of
+  hardcoding partition numbers.
+* The mounted Data volume's root is the `/private/var` domain, so
+  `/mnt2/preferences/FeatureFlags/Global.plist` is the live
+  `/var/preferences/FeatureFlags/Global.plist`.
+* `/mnt7` (xART) cannot be unmounted because the SEP gigalocker holds it
+  open. That is expected; System and Preboot are unmounted again.
+
+---
+
+## Requirements
+
+| Requirement | Notes |
+|---|---|
+| macOS | Apple Silicon or Intel. Python 3.9+ for `pwnrd`. |
+| RP2350 board | With [usbliter8](https://github.com/prdgmshift/usbliter8) installed. |
+| iPhone 11 | `iPhone12,1` / `n104ap` / CPID `0x8030`. |
+| USB-A → Lightning cable | USB-C adapters are flaky with pwned DFU. |
+| ICH checkout | `~/ICH_A12_plus_Ramdisk` (or pass `--repo`). |
+| Python deps | Installed once by `./setup.sh` in the ICH checkout. |
+
+The tool looks for the checkout at `~/ICH_A12_plus_Ramdisk`,
+`~/Projects/ICH_A12_plus_Ramdisk`, `$PWNRD_REPO`, `$ICH_REPO`, or `--repo`.
+
+---
+
+## Install
+
+```sh
+cd ~/Projects/pwnrd-prealpha
+chmod +x pwnrd
+
+# optional: run it from anywhere
+ln -sf "$PWD/pwnrd" /usr/local/bin/pwnrd
+```
+
+No third-party Python packages are used.
+
+---
+
+## Quick start — one command
+
+The **only** manual step is pwned DFU. Then run the tool and walk away:
+
+```sh
+./pwnrd
+```
+
+It prints the warning, asks you to type `I UNDERSTAND` once, then **waits for
+pwned DFU** (polling `irecovery`), and after that does everything by itself:
+
+1. downloads/builds the iOS **26.6.2** ramdisk (if missing),
+2. stages the iOS **27.0.1** `RestoreSEP` into the 26.6.2 bootchain,
+3. boots the ramdisk,
+4. waits for SSH, mounts System/Preboot/xART, initializes the gigalocker,
+   loads the 27.0.1 SEP, mounts `/mnt2`, and verifies it is writable,
+5. creates `/mnt2/preferences/FeatureFlags/` and writes `Global.plist`
+   (backing up any existing file to `Global.plist.bak`),
+6. copies `Global.plist` to `~/Desktop/Global.plist`,
+7. reboots back to iOS and waits for the ramdisk to disappear.
+
+So the full procedure is:
+
+1. Connect the RP2350 + iPhone 11.
+2. Enter DFU (Power + Volume Down, ~10 s) and run your usbliter8 pwn until
+   `PWND: usbliter8`.
+3. Run `./pwnrd` and type `I UNDERSTAND`.
+
+If you enter pwned DFU **before** running the tool, it starts immediately. If
+you run the tool first, it waits for you. `--wait-timeout SECONDS` changes the
+wait (default 600).
+
+Optional helpers:
+
+```sh
+./pwnrd doctor     # check macOS, repo, tools, bootchain, SEP, plist, device
+./pwnrd manual     # document what the one command does, step by step
+./pwnrd menu       # interactive menu (see below)
+```
+
+## Interactive menu
+
+`./pwnrd menu` (aliases `interactive`, `ui`) opens a numbered menu in the
+spirit of Legacy iOS Kit, tailored to this tool. Every device action mounts the
+partitions by itself, so there are no manual mount steps:
+
+```
+  1) Deploy everything (boot ramdisk, apply the iOS 18 UI, reboot)
+  2) FeatureFlags (apply / revert / show)
+  3) MobileGestalt (Dynamic Island, Apple Intelligence, spoof model, custom keys)
+  4) Advanced: mount partitions + SSH shell (root / alpine)
+  5) Boot the ramdisk (needs pwned DFU)
+  6) Reboot to iOS
+  7) Doctor
+  8) Manual
+  0) Quit
+```
+
+- **FeatureFlags** applies the bundled (or a custom) `Global.plist`, reverts to
+  the previous one (`Global.plist.bak`), or shows what is installed.
+- **MobileGestalt** edits `CacheExtra` in
+  `/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`
+  (under `/mnt2`): Dynamic Island, Apple Intelligence, device-model spoofing,
+  and arbitrary keys. The first write keeps a `.pwnrd.bak`; the menu can
+  restore it. iOS 26.2+ hardens MobileGestalt, so some edits may not take
+  effect on iOS 27.
+- **Advanced** mounts System/Preboot/xART, unlocks the SEP, mounts `/mnt2`,
+  and then drops you into `ssh root@localhost -p 2222` (password `alpine`).
+  There are also shell-only and reboot entries.
+
+Commands:
+
+| Command | What it does |
+|---|---|
+| `pwnrd` (or `pwnrd run` / `go` / `deploy`) | **ONE COMMAND**: wait for pwned DFU → build → boot → mount → install → reboot. |
+| `pwnrd menu` (or `interactive` / `ui`) | Interactive menu: FeatureFlags, MobileGestalt, advanced SSH shell. |
+| `pwnrd doctor` | Diagnose host tools, repo, bootchain, SEP, plist, device. |
+| `pwnrd prepare [--rebuild]` | Download/build 26.6.2 ramdisk + stage 27.0.1 SEP. |
+| `pwnrd boot` | Wait for pwned DFU, then boot the staged ramdisk. |
+| `pwnrd mount` | Wait for SSH, unlock the SEP, mount `/mnt2`. |
+| `pwnrd install-flags [--global-plist P]` | Write FeatureFlags (auto-mounts if needed). |
+| `pwnrd reboot` | Reboot the phone out of the ramdisk. |
+| `pwnrd manual` | Print the full step-by-step manual. |
+
+Useful flags: `--repo PATH`, `--port 2222`, `--force` (non-iPhone-11),
+`--no-banner`, `--wait-timeout`, `--boot-timeout`, `--ssh-timeout`,
+`--yes` (skip the typed confirmation, for automation), `--no-reboot`.
+
+---
+
+## Global.plist
+
+The bundled `Global.plist` disables the Liquid Glass / "Solarium" flags
+(`Enabled = false` for `SwiftUI → Solarium`, `SpringBoard →
+SolariumElasticHUD`, `IconServices → EnhancedGlass` /
+`SolariumCornerRadius`, `DocumentCamera → CaptureLiquidGlass`, `Photos →
+SolariumGridMagicPocket`, `Sharing → ShareSheetSolarium`,
+`AppleMediaServices → Solarium`, `Mail → SolariumSearch`, …) and enables a
+few legacy UI flags. This is the "bring back the iOS 18 UI" set.
+
+A copy is placed at `~/Desktop/Global.plist` after install.
+
+---
+
+## Under the hood (step by step)
+
+The same text is available with `pwnrd manual`. **Step 1 is the only manual
+step**; `pwnrd` performs Steps 2–7 automatically. They are documented here for
+debugging or if you want to do it by hand. All steps assume the ICH checkout
+is at `~/ICH_A12_plus_Ramdisk`.
+
+### Step 1 — Enter pwned DFU (the only manual step)
+
+1. Connect the RP2350 board and the iPhone.
+2. Put the iPhone 11 into DFU (Power + Volume Down, ~10 s).
+3. Run your usbliter8 pwn flow.
+4. Run `./pwnrd` (it waits for the device and does the rest).
+
+Optional sanity check (the tool does this for you):
+
+```sh
+cd ~/ICH_A12_plus_Ramdisk
+./tools/darwin/irecovery -q
+```
+
+You must see:
+
+```
+MODE: DFU
+PWND: usbliter8
+PRODUCT: iPhone12,1
+MODEL: n104ap
+CPID: 0x8030
+```
+
+### Step 2 — Download/build the iOS 26.6.2 ramdisk
+
+Done automatically by `./pwnrd` (or run it alone):
+
+```sh
+pwnrd prepare
+```
+
+Manual:
+
+```sh
+cd ~/ICH_A12_plus_Ramdisk
+./build.sh --build 23G90 --with-fw --kpf-set ios18
+```
+
+This downloads the 26.6.2 IPSW components and stages
+`bootchain/n104ap-26.6.2-23G90-ramdisk/`. The device must stay in pwned DFU.
+
+Then stage the **27.0.1 RestoreSEP** into that chain. Back up the 26.6.2 SEP
+**first**, then overwrite it:
+
+```sh
+cp bootchain/n104ap-26.6.2-23G90-ramdisk/sep-firmware.img4 \
+   bootchain/n104ap-26.6.2-23G90-ramdisk/sep-firmware.img4.original
+cp bootchain/n104ap-27.0.1-24A446-ramdisk/sep-firmware.img4 \
+   bootchain/n104ap-26.6.2-23G90-ramdisk/sep-firmware.img4
+```
+
+(If you do not have the 27.0.1 chain, build it once with
+`./build.sh --build 24A446`, or let `pwnrd prepare` use the bundled
+`assets/sep-firmware-27.0.1.img4`.)
+
+### Step 3 — Boot the ramdisk
+
+Done automatically by `./pwnrd` (or run it alone):
+
+```sh
+pwnrd boot
+```
+
+Manual:
+
+```sh
+cd ~/ICH_A12_plus_Ramdisk
+BOOTCHAIN_NAME=n104ap-26.6.2-23G90-ramdisk ./boot.sh
+```
+
+Wait for the ICH logo and verbose text. `boot.sh` loads the patched iBEC,
+firmwares, device tree, trustcache, ramdisk, kernel, and sends `bootx`.
+If it stalls, unplug/replug the Lightning cable once.
+
+### Step 4 — SSH in
+
+```sh
+cd ~/ICH_A12_plus_Ramdisk
+./tools/darwin/iproxy 2222 22 &
+./tools/darwin/sshpass -p alpine /usr/bin/ssh \
+  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  -p 2222 root@localhost
+```
+
+Password: `alpine`. If `iproxy` says "waiting for connection", leave it
+running — the ramdisk is still coming up.
+
+### Step 5 — Mount only what is needed, then Data
+
+In the SSH session:
+
+```sh
+mkdir -p /mnt1 /mnt2 /mnt6 /mnt7
+
+# System, Preboot, xART
+/sbin/mount_apfs /dev/disk1s1 /mnt1
+/sbin/mount_apfs /dev/disk1s6 /mnt6
+/sbin/mount_apfs /dev/disk1s3 /mnt7
+
+# SEP gigalocker + runtime SEP firmware (27.0.1 lives in Preboot)
+/usr/libexec/seputil --gigalocker-init
+SEP="/mnt6/$(cat /mnt6/active)/usr/standalone/firmware/sep-firmware.img4"
+/usr/sbin/nvram oblit-inprogress=1 rev=2
+/usr/libexec/seputil --load "$SEP"
+/usr/sbin/nvram -d oblit-inprogress
+/usr/sbin/nvram -d oblit-inprogres
+
+# Data volume: disk1s8 on this layout (disk1s2 is role "User")
+/sbin/mount_apfs /dev/disk1s8 /mnt2
+/sbin/mount | grep /mnt2
+ls /mnt2
+
+# remove temporary mounts; xART stays busy (SEP gigalocker)
+/sbin/umount /mnt1
+/sbin/umount /mnt6
+```
+
+If the partition numbers differ, scan roles with:
+
+```sh
+for d in /dev/disk1s1 /dev/disk1s2 /dev/disk1s3 /dev/disk1s4 \
+         /dev/disk1s5 /dev/disk1s6 /dev/disk1s7 /dev/disk1s8; do
+  printf "%s: " "$d"
+  /System/Library/Filesystems/apfs.fs/apfs.util -p "$d"
+done
+```
+
+Use the device whose role is exactly `Data`. Do **not** guess partitions.
+
+### Step 6 — Create FeatureFlags and write Global.plist
+
+Done automatically by `./pwnrd` (or run it alone):
+
+```sh
+pwnrd install-flags
+```
+
+Manual (from the Mac):
+
+```sh
+sshpass -p alpine /usr/bin/ssh \
+  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  -p 2222 root@localhost \
+  'mkdir -p /mnt2/preferences/FeatureFlags'
+
+sshpass -p alpine /usr/bin/ssh \
+  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  -p 2222 root@localhost \
+  'cat > /mnt2/preferences/FeatureFlags/Global.plist' \
+  < ~/Projects/pwnrd-prealpha/Global.plist
+
+sshpass -p alpine /usr/bin/ssh \
+  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  -p 2222 root@localhost \
+  'chmod 755 /mnt2/preferences /mnt2/preferences/FeatureFlags; \
+   chmod 644 /mnt2/preferences/FeatureFlags/Global.plist; \
+   ls -l /mnt2/preferences/FeatureFlags'
+```
+
+Also keep a copy on the Mac:
+
+```sh
+cp ~/Projects/pwnrd-prealpha/Global.plist ~/Desktop/Global.plist
+```
+
+The automated path backs up an existing file to `Global.plist.bak` first.
+
+### Step 7 — Reboot
+
+```sh
+sync; /sbin/reboot
+```
+
+Or hold Power + Volume Up. After the phone boots normal iOS, the flags apply.
+Expect odd/broken UI; that is part of the experiment.
+
+### Step 8 — Revert
+
+Re-enter the ramdisk and mount `/mnt2` again (Steps 1–5), then:
+
+```sh
+cp /mnt2/preferences/FeatureFlags/Global.plist.bak \
+   /mnt2/preferences/FeatureFlags/Global.plist
+sync; /sbin/reboot
+```
+
+If there is no `.bak`, delete the file and reboot:
+
+```sh
+rm /mnt2/preferences/FeatureFlags/Global.plist
+sync; /sbin/reboot
+```
+
+---
+
+## Troubleshooting
+
+| Symptom | Meaning / fix |
+|---|---|
+| Phone disappears from USB right after `mount_apfs` | Known instability of a 26.x ramdisk against a 27.x Data volume. The phone reset; re-enter pwned DFU, boot, and do mount + install in one pass. |
+| `SSH connection reset` | Ramdisk reset. Re-enter pwned DFU and retry. |
+| `build.sh` says "device must be pwned with usbliter8" | Re-run the usbliter8 pwn flow; `MODE` must be `DFU` and `PWND` must be `usbliter8`. |
+| `mount_apfs` fails on Data | Run the `apfs.util -p` role scan and use the device whose role is exactly `Data`. |
+| `umount /mnt7` says "Resource busy" | Expected. The SEP gigalocker pins xART. |
+| Phone stuck in the ramdisk | Hold Power + Volume Up to force restart, then restore with Finder if needed. |
+| UI is broken | Expected. Restore `Global.plist.bak` or delete `Global.plist` and reboot. |
+
+**Never run `seputil --securitymode`** as part of this flow; on the test device
+it reset the phone immediately without helping the mount.
+
+---
+
+## Project layout
+
+```
+pwnrd-prealpha/
+├── pwnrd                       # the CLI (Python 3, stdlib only)
+├── Global.plist                # FeatureFlags payload (bundled)
+├── assets/
+│   └── sep-firmware-27.0.1.img4  # 27.0.1 RestoreSEP used for the handoff
+└── README.md
+```
+
+The tool never modifies your ICH checkout permanently except for:
+`bootchain/n104ap-26.6.2-23G90-ramdisk/sep-firmware.img4` (the 27.0.1 SEP,
+original backed up as `sep-firmware.img4.original`) and `.last_bootchain`.

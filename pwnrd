@@ -1,0 +1,1692 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+pwnrd — pre-alpha iPhone 11 (n104ap) ramdisk + FeatureFlags installer.
+
+This is a *research* wrapper around the ICH_A12_plus_Ramdisk toolchain.
+It downloads/builds the iOS 26.6.2 SSH ramdisk, boots it on a pwned iPhone 11,
+mounts only the volumes needed to reach the Data volume, then writes a
+FeatureFlags Global.plist to /mnt2/preferences/FeatureFlags/.
+
+READ THE WARNINGS. This can brick the phone, corrupt the Data volume, or make
+iOS look/behave broken. Use only on a device you own and can restore.
+
+Requires:
+  - macOS
+  - an RP2350 board with usbliter8 installed
+  - USB-A -> Lightning cable (recommended)
+  - ICH_A12_plus_Ramdisk checkout (build.sh / boot.sh / tools)
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import hashlib
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+APP = "pwnrd"
+VERSION = "0.1.0-dev"
+CODENAME = "pre-alpha"
+
+PRODUCT = "iPhone12,1"
+MODEL = "n104ap"
+CPID = "0x8030"
+
+VERSION_2662 = "26.6.2"
+BUILD_2662 = "23G90"
+CHAIN_2662 = f"{MODEL}-{VERSION_2662}-{BUILD_2662}-ramdisk"
+
+VERSION_2701 = "27.0.1"
+BUILD_2701 = "24A446"
+CHAIN_2701 = f"{MODEL}-{VERSION_2701}-{BUILD_2701}-ramdisk"
+
+# where this script lives (project root)
+PROJECT = Path(__file__).resolve().parent
+DEFAULT_GLOBAL_PLIST = PROJECT / "Global.plist"
+DEFAULT_SEP_ASSET = PROJECT / "assets" / f"sep-firmware-{VERSION_2701}.img4"
+
+SSH_PASSWORD = "alpine"
+DESKTOP_DEFAULT = Path.home() / "Desktop"
+
+# On-device paths. /mnt2 is the Data volume root, which is the /private/var
+# domain, so /mnt2/<x> is the live /var/<x>.
+FF_DIR = "/mnt2/preferences/FeatureFlags"
+GESTALT_LIVE = ("/var/containers/Shared/SystemGroup/"
+                "systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
+                "com.apple.MobileGestalt.plist")
+GESTALT_PATH = ("/mnt2/containers/Shared/SystemGroup/"
+                "systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
+                "com.apple.MobileGestalt.plist")
+GESTALT_BACKUP = GESTALT_PATH + ".pwnrd.bak"
+
+# CacheExtra keys in com.apple.MobileGestalt.plist. The cache is a dictionary
+# of opaque keys, so these are the only human-readable handle on each setting.
+GESTALT_KEYS = {
+    "product_type": "0+nc/Udy4WNG8S+Q7a/s1A",
+    "device_class": "+3Uf0Pm5F8Xy7Onyvko0vA",
+    "artwork": "oPeik/9e8lQWMszEjbPzng",
+    "dynamic_island": "YlEtTtHlNesRBMal1CqRaA",
+    "apple_intelligence": "A62OafQ85EJAiiqKn4agtg",
+    "boot_chime": "QHxt+hGLaBPbQJbXiUJX3w",
+    "charge_limit": "37NVydb//GP/GrhuTN+exg",
+}
+
+# ArtworkDeviceSubType values that make SpringBoard lay out a Dynamic Island.
+DI_RESOLUTIONS = [
+    (2556, "iPhone 14 Pro"),
+    (2796, "iPhone 14 Pro Max"),
+    (2622, "iPhone 16 Pro"),
+    (2868, "iPhone 16 Pro Max"),
+    (2736, "iPhone 16 Plus"),
+    (2436, "iPhone X / 11 Pro"),
+]
+
+# ---------------------------------------------------------------------------
+# pretty output
+# ---------------------------------------------------------------------------
+
+_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def _c(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _COLOR else text
+
+
+def log(msg: str, kind: str = "info") -> None:
+    prefix = {
+        "info": _c("36", "[*]"),
+        "ok": _c("32", "[+]"),
+        "warn": _c("33", "[!]"),
+        "err": _c("31", "[-]"),
+        "step": _c("35", "==>"),
+        "cmd": _c("90", "  $"),
+    }.get(kind, "[*]")
+    print(f"{prefix} {msg}", flush=True)
+
+
+def die(msg: str, code: int = 1) -> "NoReturn":
+    log(msg, "err")
+    raise SystemExit(code)
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024.0
+    return f"{n:.1f} GiB"
+
+
+# ---------------------------------------------------------------------------
+# warning / intro
+# ---------------------------------------------------------------------------
+
+WARNING = r"""
++----------------------------------------------------------------------------+
+|  pwnrd 0.1.0-dev  --  PRE-ALPHA / DEVELOPER PREVIEW / NO WARRANTY          |
++----------------------------------------------------------------------------+
+|                                                                            |
+|  THIS TOOL MODIFIES THE LIVE DATA VOLUME OF AN IPHONE.                     |
+|                                                                            |
+|  * The phone may bootloop, hang, or become unusable.                       |
+|  * UI breakage is EXPECTED: blank Control Center, solid dock, broken       |
+|    sliders, Maps crashes, mixed iOS 18/26/27 elements, etc.                |
+|  * YOU CAN BRICK THE PHONE and lose all of its data.                       |
+|  * The 26.6.2 ramdisk + 27.x Data volume workaround is unstable; the       |
+|    phone can reset while /mnt2 is mounted. Finish in one run.             |
+|                                                                            |
+|  REQUIREMENTS                                                              |
+|    - macOS                                                                 |
+|    - RP2350 board with usbliter8 installed (pwned DFU)                     |
+|    - USB-A -> Lightning cable (recommended)                                |
+|    - A device you own and can restore/erase                                |
+|                                                                            |
+|  THE ONLY MANUAL STEP                                                      |
+|    Put the phone in pwned DFU and run this tool. pwnrd waits for the       |
+|    device, then builds/boots the ramdisk, edits the files and reboots      |
+|    back into iOS by itself.                                                |
+|                                                                            |
+|  If any of that is not OK, press Ctrl-C now.                               |
++----------------------------------------------------------------------------+
+"""
+
+SHORT_WARNING = (
+    "pre-alpha research tool: modifies the live Data volume, can brick the "
+    "phone, and UI breakage is expected. Use only on hardware you own."
+)
+
+
+def warn_banner(no_banner: bool) -> None:
+    if not no_banner:
+        print(WARNING, flush=True)
+
+
+def confirm(deploy: bool = True) -> None:
+    if not sys.stdin.isatty():
+        die("refusing to run non-interactively without --yes")
+    print(_c("33", 'Type "I UNDERSTAND" (all caps) to start. pwnrd will then do '
+                    'everything itself and wait for pwned DFU. Anything else aborts:'))
+    try:
+        answer = input("> ").strip()
+    except EOFError:
+        answer = ""
+    if answer != "I UNDERSTAND":
+        die("aborted by user", 130)
+
+
+# ---------------------------------------------------------------------------
+# process helpers
+# ---------------------------------------------------------------------------
+
+class ToolError(RuntimeError):
+    pass
+
+
+def run_stream(cmd, cwd=None, env=None, timeout=None) -> subprocess.CompletedProcess:
+    printable = " ".join(shlex.quote(str(c)) for c in cmd)
+    log(printable, "cmd")
+    try:
+        p = subprocess.run([str(c) for c in cmd], cwd=str(cwd) if cwd else None,
+                           env=env, timeout=timeout)
+    except FileNotFoundError as exc:
+        raise ToolError(f"missing executable: {cmd[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ToolError(f"timed out after {timeout}s: {printable}") from exc
+    if p.returncode != 0:
+        raise ToolError(f"command failed ({p.returncode}): {printable}")
+    return p
+
+
+def run_capture(cmd, cwd=None, env=None, timeout=None, check=True,
+                quiet=False) -> subprocess.CompletedProcess:
+    printable = " ".join(shlex.quote(str(c)) for c in cmd)
+    if not quiet:
+        log(printable, "cmd")
+    try:
+        p = subprocess.run([str(c) for c in cmd], cwd=str(cwd) if cwd else None,
+                           env=env, timeout=timeout,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError as exc:
+        raise ToolError(f"missing executable: {cmd[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ToolError(f"timed out after {timeout}s: {printable}") from exc
+    if not quiet:
+        out = (p.stdout + p.stderr).decode(errors="replace").strip()
+        if out:
+            print("\n".join("    " + line for line in out.splitlines()), flush=True)
+    if check and p.returncode != 0:
+        raise ToolError(f"command failed ({p.returncode}): {printable}")
+    return p
+
+
+# ---------------------------------------------------------------------------
+# repo / device discovery
+# ---------------------------------------------------------------------------
+
+def find_repo(explicit: str | None) -> Path:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    env = os.environ.get("PWNRD_REPO") or os.environ.get("ICH_REPO")
+    if env:
+        candidates.append(Path(env).expanduser())
+    home = Path.home()
+    candidates += [
+        home / "ICH_A12_plus_Ramdisk",
+        home / "Projects" / "ICH_A12_plus_Ramdisk",
+        home / "Projects" / "repo",
+        Path.cwd(),
+        Path.cwd().parent / "ICH_A12_plus_Ramdisk",
+        Path("/Users/miron/ICH_A12_plus_Ramdisk"),
+    ]
+    for cand in candidates:
+        try:
+            cand = cand.resolve()
+        except OSError:
+            continue
+        if (cand / "build.sh").is_file() and (cand / "boot.sh").is_file():
+            return cand
+    die("could not find the ICH_A12_plus_Ramdisk checkout.\n"
+        "    Pass --repo /path/to/ICH_A12_plus_Ramdisk or set PWNRD_REPO.")
+    raise AssertionError  # unreachable
+
+
+def tool_path(repo: Path, name: str) -> Path:
+    path = repo / "tools" / "darwin" / name
+    if not path.exists():
+        raise ToolError(f"missing host tool: {path}")
+    return path
+
+
+def device_state(repo: Path) -> dict:
+    irecovery = tool_path(repo, "irecovery")
+    try:
+        p = subprocess.run([str(irecovery), "-q"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=10)
+    except Exception:
+        return {}
+    state: dict[str, str] = {}
+    for line in p.stdout.decode(errors="replace").splitlines():
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            state[key.strip()] = value.strip()
+    return state
+
+
+def _validate_target(state: dict, force: bool = False) -> dict:
+    if state.get("MODEL") != MODEL or state.get("PRODUCT") != PRODUCT:
+        msg = (f"unexpected target MODEL={state.get('MODEL')} "
+               f"PRODUCT={state.get('PRODUCT')} (expected {MODEL} / {PRODUCT})")
+        if not force:
+            die(msg + "\n    Pass --force if you really mean to run on this device.")
+        log(msg, "warn")
+    return state
+
+
+WAIT_HELP = """
+[!] THE ONLY MANUAL STEP: get the phone into pwned DFU.
+
+    1) Connect the RP2350 board and the iPhone 11 (USB-A -> Lightning).
+    2) Hold Power + Volume Down for ~10 seconds to enter DFU.
+    3) Run your usbliter8 pwn flow until it reports PWND: usbliter8.
+
+    Leave the phone connected. pwnrd waits for the device, then does
+    everything else by itself: build/download the 26.6.2 ramdisk, boot it,
+    unlock + mount Data, write FeatureFlags/Global.plist, and reboot to iOS.
+"""
+
+
+def wait_for_pwned_dfu(repo: Path, timeout: int = 600, force: bool = False,
+                       poll: float = 2.0) -> dict:
+    """Block until the phone is in pwned DFU; the only manual step."""
+    state = device_state(repo)
+    if state.get("MODE") == "DFU" and state.get("PWND") == "usbliter8":
+        log("pwned DFU detected", "ok")
+        return _validate_target(state, force)
+
+    log("waiting for pwned DFU", "step")
+    print(WAIT_HELP, flush=True)
+
+    deadline = time.time() + max(1, timeout)
+    last_hint = None
+    while True:
+        state = device_state(repo)
+        mode = (state.get("MODE") or "").upper()
+        pwnd = state.get("PWND") or ""
+        if mode == "DFU" and pwnd == "usbliter8":
+            log("pwned DFU detected — starting", "ok")
+            return _validate_target(state, force)
+
+        if not state:
+            hint = "no USB device yet — connect the iPhone and the RP2350 board"
+        elif mode == "DFU":
+            hint = "DFU detected but not pwned — finish the usbliter8 pwn"
+        elif mode == "RECOVERY":
+            hint = ("device is in Recovery — hold Power + Volume Down to enter "
+                    "DFU, then run usbliter8")
+        else:
+            hint = f"device state MODE={mode or '?'} PWND={pwnd or 'none'} — waiting"
+        if hint != last_hint:
+            log(hint, "warn")
+            last_hint = hint
+
+        if time.time() >= deadline:
+            die(f"timed out after {timeout}s waiting for pwned DFU.\n"
+                "    Re-enter DFU, run usbliter8, then run pwnrd again.")
+        time.sleep(poll)
+
+
+def chain_ready(chain: Path) -> bool:
+    required = [
+        "iBoot.patched.bin",
+        "kernelcache.img4",
+        "ramdisk.img4",
+        "devicetree.img4",
+        "trustcache.img4",
+    ]
+    return all((chain / f).is_file() and (chain / f).stat().st_size > 0
+               for f in required)
+
+
+def sep_is_staged(chain: Path, asset: Path) -> bool:
+    target = chain / "sep-firmware.img4"
+    if not target.is_file() or not asset.is_file():
+        return False
+    return target.stat().st_size == asset.stat().st_size and sha256(target) == sha256(asset)
+
+
+# ---------------------------------------------------------------------------
+# prepare
+# ---------------------------------------------------------------------------
+
+def ensure_sep_asset(repo: Path, asset: Path, wait_timeout: int = 600,
+                     force: bool = False) -> None:
+    asset.parent.mkdir(parents=True, exist_ok=True)
+    if asset.is_file() and asset.stat().st_size > 0:
+        return
+
+    built = repo / "bootchain" / CHAIN_2701 / "sep-firmware.img4"
+    if built.is_file() and built.stat().st_size > 0:
+        log(f"copying {VERSION_2701} RestoreSEP from local bootchain", "step")
+        shutil.copy2(built, asset)
+        return
+
+    log(f"{VERSION_2701} SEP asset missing; building the {VERSION_2701} chain "
+        f"(downloads the {BUILD_2701} components)", "warn")
+    wait_for_pwned_dfu(repo, wait_timeout, force)
+    run_stream(["./build.sh", "--build", BUILD_2701, "--with-fw", "--kpf-set", "ios27"],
+               cwd=repo, timeout=3600)
+    built = repo / "bootchain" / CHAIN_2701 / "sep-firmware.img4"
+    if not built.is_file():
+        raise ToolError(f"build finished but {built} is missing")
+    shutil.copy2(built, asset)
+
+
+def prepare(repo: Path, rebuild: bool = False, no_banner: bool = True,
+            wait_timeout: int = 600, force: bool = False) -> None:
+    warn_banner(no_banner)
+    chain = repo / "bootchain" / CHAIN_2662
+    asset = DEFAULT_SEP_ASSET
+
+    if rebuild or not chain_ready(chain):
+        log(f"building/downloading iOS {VERSION_2662} ({BUILD_2662}) ramdisk", "step")
+        log("this downloads the IPSW components and can take several minutes", "info")
+        wait_for_pwned_dfu(repo, wait_timeout, force)
+        run_stream(["./build.sh", "--build", BUILD_2662, "--with-fw", "--kpf-set", "ios18"],
+                   cwd=repo, timeout=3600)
+    else:
+        log(f"using existing iOS {VERSION_2662} ramdisk: {chain.name}", "ok")
+
+    if not chain_ready(chain):
+        raise ToolError(f"bootchain is incomplete: {chain}")
+
+    ensure_sep_asset(repo, asset, wait_timeout, force)
+
+    # Stage the 27.0.1 RestoreSEP into the 26.6.2 bootchain. This is the fix for
+    # the SEP handoff on a 27.x device booting a 26.x ramdisk.
+    target = chain / "sep-firmware.img4"
+    backup = chain / "sep-firmware.img4.original"
+    if target.is_file() and not sep_is_staged(chain, asset):
+        if not backup.exists():
+            shutil.copy2(target, backup)
+            log(f"backed up original SEP -> {backup.name}", "info")
+    if not sep_is_staged(chain, asset):
+        shutil.copy2(asset, target)
+        log(f"staged {VERSION_2701} RestoreSEP into {chain.name}", "step")
+    else:
+        log(f"SEP already staged: {VERSION_2701} RestoreSEP", "ok")
+
+    (repo / ".last_bootchain").write_text(CHAIN_2662 + "\n")
+
+    log(f"ready: {chain}", "ok")
+    log(f"  SEP: {target.name} = {VERSION_2701} RestoreSEP "
+        f"({human_size(target.stat().st_size)}, {sha256(target)[:16]}...)", "info")
+
+
+# ---------------------------------------------------------------------------
+# boot
+# ---------------------------------------------------------------------------
+
+def boot(repo: Path, timeout: int = 600, no_banner: bool = True,
+         wait_timeout: int = 600, force: bool = False) -> None:
+    warn_banner(no_banner)
+    log(SHORT_WARNING, "warn")
+    wait_for_pwned_dfu(repo, wait_timeout, force)
+
+    chain = repo / "bootchain" / CHAIN_2662
+    if not chain_ready(chain) or not sep_is_staged(chain, DEFAULT_SEP_ASSET):
+        log("bootchain/SEP not ready; running prepare first", "step")
+        prepare(repo, no_banner=True, wait_timeout=wait_timeout, force=force)
+
+    env = os.environ.copy()
+    env["BOOTCHAIN_NAME"] = CHAIN_2662
+    log(f"booting {CHAIN_2662} (this takes about a minute)", "step")
+    run_stream(["./boot.sh"], cwd=repo, env=env, timeout=timeout)
+    log("bootx sent — the phone should show the ICH logo and verbose text", "ok")
+    log("next: pwnrd mount (or just use pwnrd for the whole flow)", "info")
+
+
+# ---------------------------------------------------------------------------
+# SSH tunnel
+# ---------------------------------------------------------------------------
+
+def _port_free(port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+class Ssh:
+    def __init__(self, repo: Path, port: int = 2222, connect_timeout: int = 180):
+        self.repo = repo
+        self.port = port
+        self.connect_timeout = connect_timeout
+        self.proc: subprocess.Popen | None = None
+        self._started = False
+        atexit.register(self.close)
+
+    # -- low level ---------------------------------------------------------
+    def _base(self) -> list[str]:
+        return [
+            str(tool_path(self.repo, "sshpass")), "-p", SSH_PASSWORD,
+            "/usr/bin/ssh",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=6",
+            "-p", str(self.port),
+            "root@localhost",
+        ]
+
+    def probe(self) -> bool:
+        try:
+            p = subprocess.run(self._base() + ["echo PWNRD_SSH_OK"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=10)
+            return b"PWNRD_SSH_OK" in p.stdout
+        except Exception:
+            return False
+
+    def run(self, remote_cmd: str, timeout: int = 90, input_bytes: bytes | None = None,
+            check: bool = True, quiet: bool = False) -> tuple[int, str]:
+        first = remote_cmd.strip().splitlines()[0]
+        if not quiet:
+            log(f"ssh> {first}" + (" ..." if "\n" in remote_cmd.strip() else ""), "cmd")
+        try:
+            p = subprocess.run(self._base() + [remote_cmd], input=input_bytes,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise ToolError(f"SSH command timed out after {timeout}s") from exc
+        out = (p.stdout + p.stderr).decode(errors="replace")
+        if out.strip() and not quiet:
+            print("\n".join("    " + line for line in out.rstrip().splitlines()),
+                  flush=True)
+        if check and p.returncode != 0:
+            raise ToolError(f"SSH command failed ({p.returncode}): {first}")
+        return p.returncode, out
+
+    def run_bytes(self, remote_cmd: str, timeout: int = 90,
+                  input_bytes: bytes | None = None) -> bytes:
+        """Like run(), but binary-safe (stdout only, no decoding).
+
+        Needed for binary plists such as MobileGestalt.plist.
+        """
+        try:
+            p = subprocess.run(self._base() + [remote_cmd], input=input_bytes,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise ToolError(f"SSH command timed out after {timeout}s") from exc
+        if p.returncode != 0:
+            err = p.stderr.decode(errors="replace").strip()
+            raise ToolError(f"SSH command failed ({p.returncode}): "
+                            f"{remote_cmd.splitlines()[0]}\n    {err}")
+        return p.stdout
+
+    def shell(self) -> int:
+        """Open an interactive shell (password is supplied by sshpass)."""
+        cmd = self._base()
+        idx = cmd.index("/usr/bin/ssh") + 1
+        cmd.insert(idx, "-t")
+        log(f"opening SSH shell on 127.0.0.1:{self.port} "
+            f"(user root, password {SSH_PASSWORD})", "step")
+        log("type 'exit' to come back to the pwnrd menu", "info")
+        try:
+            return subprocess.call(cmd)
+        except KeyboardInterrupt:
+            return 130
+
+    # -- lifecycle ---------------------------------------------------------
+    def start(self) -> None:
+        if self.probe():
+            log(f"reusing existing SSH tunnel on port {self.port}", "ok")
+            self._started = True
+            return
+        port = self.port
+        while port < self.port + 12 and not _port_free(port):
+            port += 1
+        if port >= self.port + 12:
+            raise ToolError("no free local port for iproxy")
+        self.port = port
+        iproxy = tool_path(self.repo, "iproxy")
+        log(f"starting iproxy {self.port} -> 22", "step")
+        self.proc = subprocess.Popen([str(iproxy), str(self.port), "22"],
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        self._started = True
+        if not self.wait_ssh(self.connect_timeout):
+            self.close()
+            raise ToolError(
+                "SSH did not come up on the ramdisk.\n"
+                "    - check that the ramdisk actually booted (screen/verbose text)\n"
+                "    - try unplugging and replugging the Lightning cable\n"
+                "    - if the phone disappeared from USB, it reset: re-enter pwned DFU"
+            )
+
+    def wait_ssh(self, timeout: int) -> bool:
+        log(f"waiting up to {timeout}s for SSH on 127.0.0.1:{self.port}", "info")
+        started = time.time()
+        while time.time() - started < timeout:
+            if self.probe():
+                log("SSH is up", "ok")
+                return True
+            if self.proc and self.proc.poll() is not None:
+                return False
+            time.sleep(2)
+        return False
+
+    def close(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self.proc = None
+
+
+# ---------------------------------------------------------------------------
+# mount
+# ---------------------------------------------------------------------------
+
+# apfs.util -p prints exactly the APFS role string on iOS (mount_ich strcmp()s
+# it, which is how it locates System/Data/Preboot/xART). On this iOS 27 layout
+# Data is disk1s8 and disk1s2 is role "User", so never hardcode disk1s2.
+SCAN_ROLES = r"""
+for d in /dev/disk1s1 /dev/disk1s2 /dev/disk1s3 /dev/disk1s4 /dev/disk1s5 \
+         /dev/disk1s6 /dev/disk1s7 /dev/disk1s8 \
+         /dev/disk0s1s1 /dev/disk0s1s2 /dev/disk0s1s3 /dev/disk0s1s4 \
+         /dev/disk0s1s5 /dev/disk0s1s6 /dev/disk0s1s7 /dev/disk0s1s8; do
+    [ -e "$d" ] || continue
+    r=$(/System/Library/Filesystems/apfs.fs/apfs.util -p "$d" 2>/dev/null | tr '\n' ' ')
+    echo "PWNRD_ROLE $d $r"
+done
+"""
+
+KNOWN_ROLES = ("System", "Data", "Preboot", "xART", "Hardware", "Update",
+               "Baseband", "User", "Recovery", "VM")
+
+DEFAULT_DEVICES = {
+    "System": "/dev/disk1s1",
+    "Preboot": "/dev/disk1s6",
+    "xART": "/dev/disk1s3",
+    "Data": "/dev/disk1s8",
+}
+
+
+def _canon_role(raw: str) -> str | None:
+    low = " ".join(raw.split()).strip().lower()
+    if not low:
+        return None
+    if "baseband" in low:
+        return "baseband"  # never confuse "Baseband Data" with Data
+    for known in KNOWN_ROLES:
+        if low == known.lower():
+            return known.lower()
+    for known in KNOWN_ROLES:
+        if known.lower() in low:
+            return known.lower()
+    return None
+
+
+def pick_devices(ssh: Ssh) -> dict[str, str]:
+    _, out = ssh.run(SCAN_ROLES, timeout=60)
+    roles: dict[str, str] = {}
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("PWNRD_ROLE "):
+            continue
+        parts = line.split(None, 2)  # ["PWNRD_ROLE", "/dev/disk1s8", "Data"]
+        if len(parts) < 2:
+            continue
+        dev = parts[1]
+        raw = parts[2] if len(parts) > 2 else ""
+        role = _canon_role(raw)
+        if role:
+            roles.setdefault(role, dev)
+
+    chosen = {name: roles.get(name.lower(), dev)
+              for name, dev in DEFAULT_DEVICES.items()}
+
+    for name, dev in sorted(roles.items()):
+        log(f"APFS role {name:8s} -> {dev}", "info")
+    if "data" not in roles:
+        log(f"Data role not reported; falling back to {DEFAULT_DEVICES['Data']} "
+            f"(override by editing DEFAULT_DEVICES if this layout changes)", "warn")
+
+    # sanity: never mount the wrong volume as Data
+    if chosen["Data"] == roles.get("baseband"):
+        raise ToolError(f"refusing to mount {chosen['Data']} as Data (Baseband)")
+    if chosen["Data"] in (chosen["System"], chosen["Preboot"], chosen["xART"]):
+        raise ToolError("role scan resolved Data to an overlapping device")
+
+    log("mount targets: " + ", ".join(f"{k}={v}" for k, v in chosen.items()), "ok")
+    return chosen
+
+
+def mount_everything_needed(ssh: Ssh) -> None:
+    devices = pick_devices(ssh)
+    q = {k: shlex.quote(v) for k, v in devices.items()}
+
+    # Only mount what is needed to reach Data. System/Preboot/xART are
+    # temporary and get unmounted again; xART stays because the SEP
+    # gigalocker pins it.
+    script = f"""
+set -e
+mkdir -p /mnt1 /mnt2 /mnt6 /mnt7
+
+/sbin/mount | grep -q ' on /mnt1 ' || /sbin/mount_apfs {q['System']} /mnt1
+/sbin/mount | grep -q ' on /mnt6 ' || /sbin/mount_apfs {q['Preboot']} /mnt6
+/sbin/mount | grep -q ' on /mnt7 ' || /sbin/mount_apfs {q['xART']} /mnt7
+
+SV=/mnt1/System/Library/CoreServices/SystemVersion.plist
+if [ -f "$SV" ]; then
+    VER=$(grep -A1 '<key>ProductVersion</key>' "$SV" 2>/dev/null | tail -1 | sed 's/.*<string>//; s/<.*//')
+    BLD=$(grep -A1 '<key>ProductBuildVersion</key>' "$SV" 2>/dev/null | tail -1 | sed 's/.*<string>//; s/<.*//')
+    echo "PWNRD: installed OS $VER ($BLD)  [this is the phone, not the ramdisk]"
+fi
+
+echo "PWNRD: gigalocker-init"
+/usr/libexec/seputil --gigalocker-init
+
+ACTIVE=$(cat /mnt6/active 2>/dev/null || true)
+SEP="/mnt6/$ACTIVE/usr/standalone/firmware/sep-firmware.img4"
+if [ ! -f "$SEP" ]; then
+    SEP=$(find /mnt6 -iname 'sep-firmware.img4' 2>/dev/null | head -1)
+fi
+[ -f "$SEP" ] || {{ echo "PWNRD: SEP firmware not found under /mnt6" >&2; exit 11; }}
+echo "PWNRD: loading SEP $SEP"
+
+/usr/sbin/nvram oblit-inprogress=1 rev=2 2>/dev/null || true
+/usr/libexec/seputil --load "$SEP"
+/usr/sbin/nvram -d oblit-inprogress 2>/dev/null || true
+/usr/sbin/nvram -d oblit-inprogres 2>/dev/null || true
+
+echo "PWNRD: mounting Data"
+/sbin/mount | grep -q ' on /mnt2 ' || /sbin/mount_apfs {q['Data']} /mnt2
+/sbin/mount | grep ' on /mnt2 '
+
+[ -d /mnt2/root ]   || {{ echo "PWNRD: /mnt2/root missing" >&2; exit 12; }}
+[ -d /mnt2/mobile ] || {{ echo "PWNRD: /mnt2/mobile missing" >&2; exit 13; }}
+[ -d /mnt2/containers/Data/System ] || echo "PWNRD: note: /mnt2/containers/Data/System missing (unexpected but not fatal)"
+
+# prove it is writable, then clean up the temporary mounts
+touch /mnt2/.pwnrd_write_test
+rm -f /mnt2/.pwnrd_write_test
+
+/sbin/umount /mnt1 2>/dev/null || true
+/sbin/umount /mnt6 2>/dev/null || true
+
+echo "PWNRD_MOUNT_OK"
+"""
+    _, out = ssh.run(script, timeout=180)
+    if "PWNRD_MOUNT_OK" not in out:
+        raise ToolError("mount sequence did not finish cleanly")
+    log("/mnt2 is mounted read-write (xART remains mounted: SEP gigalocker pins it)", "ok")
+
+
+# ---------------------------------------------------------------------------
+# FeatureFlags install
+# ---------------------------------------------------------------------------
+
+INSTALL_SCRIPT = r"""
+set -e
+[ "$(/sbin/mount | grep -c ' on /mnt2 ')" -gt 0 ] || { echo "PWNRD: /mnt2 is not mounted" >&2; exit 21; }
+
+mkdir -p /mnt2/preferences/FeatureFlags
+
+if [ -f /mnt2/preferences/FeatureFlags/Global.plist ] && \
+   [ ! -f /mnt2/preferences/FeatureFlags/Global.plist.bak ]; then
+    cp -p /mnt2/preferences/FeatureFlags/Global.plist \
+          /mnt2/preferences/FeatureFlags/Global.plist.bak
+    echo "PWNRD: backed up existing Global.plist -> Global.plist.bak"
+fi
+
+cat > /mnt2/preferences/FeatureFlags/Global.plist
+
+chmod 755 /mnt2/preferences /mnt2/preferences/FeatureFlags 2>/dev/null || true
+chmod 644 /mnt2/preferences/FeatureFlags/Global.plist
+
+echo "PWNRD: installed files:"
+ls -l /mnt2/preferences/FeatureFlags
+echo "PWNRD_FLAGS_OK"
+"""
+
+
+def data_is_mounted(ssh: Ssh) -> bool:
+    _, out = ssh.run("/sbin/mount | grep ' on /mnt2 ' || true",
+                     check=False, quiet=True)
+    return "/mnt2" in out
+
+
+def _ensure_mounted(ssh: Ssh) -> None:
+    if not data_is_mounted(ssh):
+        log("/mnt2 is not mounted; running the mount/unlock sequence first", "step")
+        mount_everything_needed(ssh)
+
+
+def install_flags(ssh: Ssh, plist_path: Path, desktop_dir: Path) -> None:
+    _ensure_mounted(ssh)
+
+    plist_path = plist_path.expanduser().resolve()
+    if not plist_path.is_file():
+        raise ToolError(f"Global.plist not found: {plist_path}")
+    try:
+        with plist_path.open("rb") as f:
+            parsed = plistlib.load(f)
+    except Exception as exc:
+        raise ToolError(f"invalid plist {plist_path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ToolError("Global.plist root must be a dictionary")
+    log(f"using plist: {plist_path} ({human_size(plist_path.stat().st_size)}, "
+        f"{len(parsed)} top-level keys)", "info")
+
+    data = plist_path.read_bytes()
+    _, out = ssh.run(INSTALL_SCRIPT, timeout=90, input_bytes=data)
+    if "PWNRD_FLAGS_OK" not in out:
+        raise ToolError("FeatureFlags install did not complete")
+
+    # Keep a copy on the Mac desktop, as requested.
+    desktop_dir = desktop_dir.expanduser()
+    desktop_dir.mkdir(parents=True, exist_ok=True)
+    dst = desktop_dir / "Global.plist"
+    if dst.exists():
+        backup = desktop_dir / f"Global.plist.bak.{time.strftime('%Y%m%d-%H%M%S')}"
+        shutil.copy2(dst, backup)
+        log(f"backed up existing {dst} -> {backup.name}", "warn")
+    shutil.copy2(plist_path, dst)
+    log(f"copied Global.plist -> {dst}", "ok")
+
+    print()
+    log("FeatureFlags installed:", "ok")
+    print("    /mnt2/preferences/FeatureFlags/Global.plist")
+    print(f"    {dst}")
+    log("UI breakage is expected. If things go wrong, restore Global.plist.bak "
+        "and reboot (see pwnrd manual).", "warn")
+
+
+REVERT_SCRIPT = f"""
+set -e
+FF={FF_DIR}
+if [ -f "$FF/Global.plist.bak" ]; then
+    cp -p "$FF/Global.plist.bak" "$FF/Global.plist"
+    echo "PWNRD: restored Global.plist from Global.plist.bak"
+elif [ -f "$FF/Global.plist" ]; then
+    rm -f "$FF/Global.plist"
+    echo "PWNRD: removed Global.plist (no backup existed)"
+else
+    echo "PWNRD: nothing to revert"
+fi
+ls -l "$FF" 2>/dev/null || true
+echo PWNRD_REVERT_OK
+"""
+
+
+def revert_flags(ssh: Ssh) -> None:
+    """Restore the pre-pwnrd Global.plist (or remove it) on the device."""
+    _ensure_mounted(ssh)
+    _, out = ssh.run(REVERT_SCRIPT, timeout=60)
+    if "PWNRD_REVERT_OK" not in out:
+        raise ToolError("FeatureFlags revert did not complete")
+    log("FeatureFlags reverted; reboot for it to take effect", "ok")
+
+
+def show_flags(ssh: Ssh) -> None:
+    _ensure_mounted(ssh)
+    ssh.run(f"ls -l {FF_DIR} 2>/dev/null || echo '(no FeatureFlags dir)'; "
+            f"echo ---; cat {FF_DIR}/Global.plist 2>/dev/null | head -c 6000",
+            timeout=60, check=False)
+
+
+# ---------------------------------------------------------------------------
+# reboot
+# ---------------------------------------------------------------------------
+
+def reboot(ssh: Ssh) -> None:
+    log("requesting reboot to normal iOS", "step")
+    try:
+        ssh.run("sync; /sbin/reboot", timeout=15, check=False, quiet=True)
+    except Exception:
+        pass
+    log("reboot sent (SSH dropping is normal)", "ok")
+    log("if the phone stays in the ramdisk: hold Power + Volume Up to force restart", "warn")
+
+
+def wait_for_ios(ssh: Ssh, timeout: int = 120) -> None:
+    log("waiting for the ramdisk to go away (iOS is booting)", "info")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not ssh.probe():
+            log("ramdisk is gone — the phone is booting iOS", "ok")
+            return
+        time.sleep(2)
+    log("SSH still responds; the phone may still be shutting down. If it is "
+        "stuck, hold Power + Volume Up.", "warn")
+
+
+# ---------------------------------------------------------------------------
+# deploy (everything)
+# ---------------------------------------------------------------------------
+
+def deploy(repo: Path, args) -> None:
+    warn_banner(args.no_banner)
+    if not args.yes:
+        confirm()
+    log(SHORT_WARNING, "warn")
+    log(f"{APP} {VERSION} ({CODENAME}) — one-command deploy for {PRODUCT} / {MODEL}", "step")
+    log("the only manual step is pwned DFU — pwnrd does the rest", "info")
+
+    wait = getattr(args, "wait_timeout", 600)
+    wait_for_pwned_dfu(repo, wait, args.force)
+
+    prepare(repo, rebuild=args.rebuild, no_banner=True,
+            wait_timeout=wait, force=args.force)
+
+    # a cold build can take minutes; make sure the phone is still there
+    wait_for_pwned_dfu(repo, wait, args.force)
+
+    boot(repo, timeout=args.boot_timeout, no_banner=True,
+         wait_timeout=wait, force=args.force)
+
+    ssh = Ssh(repo, args.port, connect_timeout=args.ssh_timeout)
+    try:
+        ssh.start()
+        mount_everything_needed(ssh)
+        install_flags(ssh, Path(args.global_plist), Path(args.desktop_dir))
+        if not args.no_reboot:
+            reboot(ssh)
+            wait_for_ios(ssh)
+    finally:
+        ssh.close()
+
+    log("deploy complete", "ok")
+    if args.no_reboot:
+        log("phone left in the ramdisk with /mnt2 mounted; reboot when ready", "info")
+    else:
+        log(f"Global.plist installed and the phone rebooted to iOS. "
+            f"A copy is on your Desktop: {Path(args.desktop_dir) / 'Global.plist'}", "info")
+
+
+def _reboot_and_wait(ssh: Ssh) -> None:
+    reboot(ssh)
+    wait_for_ios(ssh)
+
+
+# ---------------------------------------------------------------------------
+# MobileGestalt
+# ---------------------------------------------------------------------------
+
+def gestalt_read(ssh: Ssh) -> dict:
+    _ensure_mounted(ssh)
+    raw = ssh.run_bytes(f"cat {shlex.quote(GESTALT_PATH)}", timeout=120)
+    try:
+        plist = plistlib.loads(raw)
+    except Exception as exc:
+        raise ToolError(f"could not parse {GESTALT_PATH}: {exc}") from exc
+    if not isinstance(plist, dict) or not isinstance(plist.get("CacheExtra"), dict):
+        raise ToolError(f"{GESTALT_PATH} has no CacheExtra dictionary")
+    return plist
+
+
+def gestalt_write(ssh: Ssh, plist: dict) -> None:
+    _ensure_mounted(ssh)
+    backup = shlex.quote(GESTALT_BACKUP)
+    path = shlex.quote(GESTALT_PATH)
+    ssh.run(f"[ -f {backup} ] || cp -p {path} {backup}", timeout=60)
+    data = plistlib.dumps(plist, fmt=plistlib.FMT_BINARY)
+    ssh.run(f"cat > {path}", input_bytes=data, timeout=120, quiet=True)
+    log(f"MobileGestalt.plist written ({human_size(len(data))}, "
+        f"backup: {GESTALT_BACKUP})", "ok")
+
+
+def gestalt_edit(ssh: Ssh, sets: dict | None = None, removes: list | None = None,
+                 artwork_sets: dict | None = None,
+                 artwork_removes: list | None = None) -> None:
+    plist = gestalt_read(ssh)
+    extra = plist["CacheExtra"]
+    for key in removes or []:
+        extra.pop(key, None)
+    for key, value in (sets or {}).items():
+        extra[key] = value
+    if artwork_sets or artwork_removes:
+        art = extra.get(GESTALT_KEYS["artwork"])
+        if not isinstance(art, dict):
+            art = {}
+            extra[GESTALT_KEYS["artwork"]] = art
+        for key in artwork_removes or []:
+            art.pop(key, None)
+        for key, value in (artwork_sets or {}).items():
+            art[key] = value
+    gestalt_write(ssh, plist)
+
+
+# ---------------------------------------------------------------------------
+# interactive menu
+# ---------------------------------------------------------------------------
+
+def _prompt(text: str, default: str = "") -> str:
+    try:
+        answer = input(text).strip()
+    except EOFError:
+        return ""
+    return answer or default
+
+
+def _pause() -> None:
+    try:
+        input("\npress Enter to continue...")
+    except EOFError:
+        pass
+
+
+def _submenu(title: str, items: list) -> None:
+    while True:
+        print()
+        print(_c("36", f"== {title} =="))
+        for i, (label, _fn) in enumerate(items, 1):
+            print(f"  {i}) {label}")
+        print("  0) back")
+        choice = _prompt("> ")
+        if choice in ("", "0", "b", "back", "q", "quit"):
+            return
+        if not (choice.isdigit() and 1 <= int(choice) <= len(items)):
+            log("invalid option", "warn")
+            continue
+        try:
+            items[int(choice) - 1][1]()
+        except ToolError as exc:
+            log(str(exc), "err")
+        except KeyboardInterrupt:
+            log("interrupted", "warn")
+        _pause()
+
+
+def menu(repo: Path, args) -> None:
+    warn_banner(args.no_banner)
+    log(SHORT_WARNING, "warn")
+    log(f"{APP} {VERSION} ({CODENAME}) interactive menu", "step")
+
+    def with_ssh(fn, mount: bool = True) -> None:
+        ssh = Ssh(repo, args.port, connect_timeout=args.ssh_timeout)
+        try:
+            ssh.start()
+            if mount:
+                mount_everything_needed(ssh)
+            fn(ssh)
+        finally:
+            ssh.close()
+
+    # -- FeatureFlags ------------------------------------------------------
+    def featureflags_menu() -> None:
+        def apply_flags() -> None:
+            with_ssh(lambda ssh: install_flags(ssh, Path(args.global_plist),
+                                              Path(args.desktop_dir)))
+
+        def apply_custom() -> None:
+            path = _prompt("path to a Global.plist (empty cancels): ")
+            if path:
+                with_ssh(lambda ssh: install_flags(ssh, Path(path).expanduser(),
+                                                  Path(args.desktop_dir)))
+
+        def revert_action() -> None:
+            def fn(ssh: Ssh) -> None:
+                revert_flags(ssh)
+                if _prompt("reboot to iOS now? [y/N] ").lower().startswith("y"):
+                    _reboot_and_wait(ssh)
+            with_ssh(fn)
+
+        def show_action() -> None:
+            with_ssh(show_flags)
+
+        _submenu("FeatureFlags", [
+            ("apply the iOS 18 UI flags (Global.plist)", apply_flags),
+            ("apply a custom Global.plist", apply_custom),
+            ("revert to the previous Global.plist", revert_action),
+            ("show what is installed", show_action),
+        ])
+
+    # -- MobileGestalt -----------------------------------------------------
+    def gestalt_menu() -> None:
+        log("note: iOS 26.2+ hardens MobileGestalt; edits may not take effect "
+            "on this iOS 27 device", "warn")
+
+        def enable_di() -> None:
+            for i, (res, name) in enumerate(DI_RESOLUTIONS, 1):
+                print(f"  {i}) {res}  ({name})")
+            choice = _prompt("resolution> ", "1")
+            res = DI_RESOLUTIONS[0][0]
+            if choice.isdigit() and 1 <= int(choice) <= len(DI_RESOLUTIONS):
+                res = DI_RESOLUTIONS[int(choice) - 1][0]
+            with_ssh(lambda ssh: gestalt_edit(
+                ssh,
+                sets={GESTALT_KEYS["dynamic_island"]: 1},
+                artwork_sets={"ArtworkDeviceSubType": res}))
+
+        def disable_di() -> None:
+            with_ssh(lambda ssh: gestalt_edit(
+                ssh,
+                removes=[GESTALT_KEYS["dynamic_island"]],
+                artwork_removes=["ArtworkDeviceSubType"]))
+
+        def enable_ai() -> None:
+            with_ssh(lambda ssh: gestalt_edit(
+                ssh, sets={GESTALT_KEYS["apple_intelligence"]: 1}))
+            log("also needs a supported region/language and eligibility files; "
+                "reboot and check Settings > Apple Intelligence & Siri", "info")
+
+        def disable_ai() -> None:
+            with_ssh(lambda ssh: gestalt_edit(
+                ssh, removes=[GESTALT_KEYS["apple_intelligence"]]))
+
+        def spoof_model() -> None:
+            def fn(ssh: Ssh) -> None:
+                plist = gestalt_read(ssh)
+                extra = plist["CacheExtra"]
+                log(f"current ProductType: "
+                    f"{extra.get(GESTALT_KEYS['product_type'])!r}", "info")
+                prod = _prompt("new ProductType (e.g. iPhone17,1; empty cancels): ")
+                if not prod:
+                    return
+                if not re.fullmatch(r"[A-Za-z][\w.]*,\d+", prod):
+                    raise ToolError(f"that does not look like a ProductType: {prod!r}")
+                desc = _prompt("marketing name (optional, e.g. iPhone 16 Pro): ")
+                extra[GESTALT_KEYS["product_type"]] = prod
+                if desc:
+                    art = extra.get(GESTALT_KEYS["artwork"])
+                    if not isinstance(art, dict):
+                        art = {}
+                        extra[GESTALT_KEYS["artwork"]] = art
+                    art["ArtworkDeviceProductDescription"] = desc
+                gestalt_write(ssh, plist)
+            with_ssh(fn)
+
+        def custom_key() -> None:
+            def fn(ssh: Ssh) -> None:
+                plist = gestalt_read(ssh)
+                extra = plist["CacheExtra"]
+                key = _prompt("CacheExtra key (empty cancels): ")
+                if not key:
+                    return
+                kind = _prompt("type [str/int/bool/float] (default str): ",
+                               "str").lower()
+                raw = _prompt("value: ")
+                if kind in ("int", "integer"):
+                    value = int(raw)
+                elif kind in ("bool", "boolean"):
+                    value = raw.lower() in ("1", "true", "yes", "y", "on")
+                elif kind in ("float", "double"):
+                    value = float(raw)
+                else:
+                    value = raw
+                extra[key] = value
+                gestalt_write(ssh, plist)
+                log(f"set CacheExtra[{key!r}] = {value!r}", "ok")
+            with_ssh(fn)
+
+        def show_values() -> None:
+            def fn(ssh: Ssh) -> None:
+                extra = gestalt_read(ssh)["CacheExtra"]
+                for label, key in GESTALT_KEYS.items():
+                    if key in extra:
+                        value = extra[key]
+                        if isinstance(value, dict):
+                            value = {k: value[k] for k in sorted(value)
+                                     if k.startswith("ArtworkDevice")}
+                        print(f"  {label:20s} {key} = {value!r}")
+                print(f"  ... {len(extra)} keys total in CacheExtra")
+            with_ssh(fn)
+
+        def restore_backup() -> None:
+            def fn(ssh: Ssh) -> None:
+                _ensure_mounted(ssh)
+                _, out = ssh.run(
+                    f"if [ -f {shlex.quote(GESTALT_BACKUP)} ]; then "
+                    f"cp -p {shlex.quote(GESTALT_BACKUP)} {shlex.quote(GESTALT_PATH)}; "
+                    f"echo PWNRD_RESTORED; else echo PWNRD_NO_BACKUP; fi", timeout=60)
+                if "PWNRD_RESTORED" in out:
+                    log("MobileGestalt restored from .pwnrd.bak", "ok")
+                else:
+                    log("no .pwnrd.bak on the device", "warn")
+            with_ssh(fn)
+
+        _submenu("MobileGestalt", [
+            ("Dynamic Island: enable", enable_di),
+            ("Dynamic Island: disable", disable_di),
+            ("Apple Intelligence: enable", enable_ai),
+            ("Apple Intelligence: disable", disable_ai),
+            ("Spoof the device model (ProductType)", spoof_model),
+            ("Set a custom CacheExtra key", custom_key),
+            ("Show current values", show_values),
+            ("Restore the MobileGestalt backup", restore_backup),
+        ])
+
+    # -- Advanced: automatic mount + SSH shell ------------------------------
+    def advanced_menu() -> None:
+        def mount_only() -> None:
+            with_ssh(lambda ssh: log("all needed partitions are mounted", "ok"))
+
+        def shell_mounted() -> None:
+            with_ssh(lambda ssh: ssh.shell())
+
+        def shell_only() -> None:
+            with_ssh(lambda ssh: ssh.shell(), mount=False)
+
+        def reboot_action() -> None:
+            with_ssh(_reboot_and_wait, mount=False)
+
+        _submenu("Advanced ramdisk", [
+            ("mount the partitions automatically", mount_only),
+            ("mount + open the SSH shell (root@localhost -p 2222 / alpine)",
+             shell_mounted),
+            ("open the SSH shell without mounting", shell_only),
+            ("reboot to iOS", reboot_action),
+        ])
+
+    # -- main menu ---------------------------------------------------------
+    actions = {
+        "1": (lambda: deploy(repo, args), True),
+        "2": (featureflags_menu, False),
+        "3": (gestalt_menu, False),
+        "4": (advanced_menu, False),
+        "5": (lambda: boot(repo, args.boot_timeout, True,
+                           args.wait_timeout, args.force), True),
+        "6": (lambda: with_ssh(_reboot_and_wait, mount=False), True),
+        "7": (lambda: doctor(repo), True),
+        "8": (manual, True),
+    }
+
+    while True:
+        print()
+        print(_c("35", f"{APP} {VERSION} ({CODENAME})"))
+        print("  1) Deploy everything (boot ramdisk, apply the iOS 18 UI, reboot)")
+        print("  2) FeatureFlags (apply / revert / show)")
+        print("  3) MobileGestalt (Dynamic Island, Apple Intelligence, spoof model, custom keys)")
+        print("  4) Advanced: mount partitions + SSH shell (root / alpine)")
+        print("  5) Boot the ramdisk (needs pwned DFU)")
+        print("  6) Reboot to iOS")
+        print("  7) Doctor")
+        print("  8) Manual")
+        print("  0) Quit")
+        choice = _prompt("pwnrd> ")
+        if choice in ("", "0", "q", "quit", "exit"):
+            return
+        entry = actions.get(choice)
+        if not entry:
+            log("invalid option", "warn")
+            continue
+        action, pause_after = entry
+        try:
+            action()
+        except ToolError as exc:
+            log(str(exc), "err")
+        except KeyboardInterrupt:
+            log("interrupted", "warn")
+        if pause_after:
+            _pause()
+
+
+# ---------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------
+
+def doctor(repo: Path) -> None:
+    print(f"{APP} {VERSION} ({CODENAME})")
+    print(f"  host   : {'macOS' if sys.platform == 'darwin' else sys.platform} / python {sys.version.split()[0]}")
+    print(f"  project: {PROJECT}")
+    print()
+    if sys.platform != "darwin":
+        log("this tool requires macOS", "err")
+    else:
+        log("macOS: OK", "ok")
+
+    print(f"  repo   : {repo}")
+    for name in ("irecovery", "iproxy", "sshpass", "img4"):
+        try:
+            tool_path(repo, name)
+            log(f"tool {name}: OK", "ok")
+        except ToolError as exc:
+            log(str(exc), "err")
+
+    chain = repo / "bootchain" / CHAIN_2662
+    if chain_ready(chain):
+        log(f"{CHAIN_2662}: OK", "ok")
+    else:
+        log(f"{CHAIN_2662}: missing/incomplete", "warn")
+
+    if DEFAULT_SEP_ASSET.is_file():
+        log(f"SEP asset {DEFAULT_SEP_ASSET.name}: OK "
+            f"({human_size(DEFAULT_SEP_ASSET.stat().st_size)}, "
+            f"{sha256(DEFAULT_SEP_ASSET)[:16]}...)", "ok")
+    else:
+        log(f"SEP asset {DEFAULT_SEP_ASSET.name}: missing", "err")
+
+    if chain_ready(chain) and DEFAULT_SEP_ASSET.is_file():
+        if sep_is_staged(chain, DEFAULT_SEP_ASSET):
+            log(f"SEP staged in {CHAIN_2662}: 27.0.1 RestoreSEP", "ok")
+        else:
+            log("SEP not staged yet: run pwnrd prepare", "warn")
+
+    try:
+        with DEFAULT_GLOBAL_PLIST.open("rb") as f:
+            plistlib.load(f)
+        log(f"Global.plist: OK ({human_size(DEFAULT_GLOBAL_PLIST.stat().st_size)})", "ok")
+    except Exception as exc:
+        log(f"Global.plist: invalid ({exc})", "err")
+
+    state = device_state(repo)
+    if state:
+        log("device: " + " ".join(f"{k}={state.get(k, '?')}" for k in
+                                  ("PRODUCT", "MODEL", "MODE", "PWND", "CPID")), "info")
+        if state.get("MODE") == "DFU" and state.get("PWND") == "usbliter8":
+            log("pwned DFU: OK", "ok")
+        else:
+            log("device is not in pwned DFU", "warn")
+    else:
+        log("device: not connected", "warn")
+
+    print()
+    log("next: pwnrd   (one command: waits for pwned DFU, then does everything)", "info")
+
+
+# ---------------------------------------------------------------------------
+# manual
+# ---------------------------------------------------------------------------
+
+MANUAL = f"""
+{APP} {VERSION} ({CODENAME}) — HOW IT WORKS / STEP-BY-STEP
+{'=' * 72}
+
+HOW TO USE (ONE COMMAND)
+  The only thing you do by hand is STEP 1. Then run:
+
+       pwnrd
+
+  Type I UNDERSTAND once. pwnrd waits for pwned DFU, then performs STEPS
+  2-7 automatically: build/download the ramdisk, stage the 27.0.1 SEP,
+  boot, unlock + mount Data, install Global.plist, and reboot to iOS.
+  The steps below document exactly what the tool does (for debugging, or
+  if you prefer to do it by hand).
+
+MENU (INTERACTIVE, OPTIONAL)
+       pwnrd menu
+
+  A numbered menu, in the spirit of Legacy iOS Kit but built for this tool:
+
+    1) Deploy everything (same as plain pwnrd)
+    2) FeatureFlags
+         - apply the iOS 18 UI flags (Global.plist)
+         - apply a custom Global.plist
+         - revert to the previous Global.plist
+         - show what is installed
+    3) MobileGestalt
+         - Dynamic Island: enable / disable
+         - Apple Intelligence: enable / disable
+         - spoof the device model (ProductType)
+         - set a custom CacheExtra key
+         - show current values
+         - restore the MobileGestalt backup
+    4) Advanced ramdisk
+         - mount the partitions automatically
+         - mount + open an SSH shell (root@localhost -p 2222 / alpine)
+         - open the SSH shell without mounting
+         - reboot to iOS
+    5) Boot the ramdisk     6) Reboot to iOS
+    7) Doctor               8) Manual
+
+  Everything that touches the device mounts the partitions by itself, so
+  you never have to run the mount steps by hand. MobileGestalt edits are
+  written to:
+       {GESTALT_PATH}
+  (backup: .pwnrd.bak). Note: iOS 26.2+ hardens MobileGestalt, so some
+  edits may not take effect on this iOS 27 device.
+
+REQUIREMENTS
+  - macOS (Apple Silicon or Intel)
+  - RP2350 board with usbliter8 installed
+  - USB-A -> Lightning cable (recommended; USB-C adapters are flaky)
+  - ICH_A12_plus_Ramdisk checkout containing build.sh / boot.sh / tools
+  - Python 3.9+
+  - An iPhone 11 (iPhone12,1 / n104ap / CPID 0x8030) you own
+  - A recent backup. THIS CAN BRICK THE PHONE.
+
+RISKS
+  - The phone may bootloop or refuse to boot.
+  - The Data volume can be corrupted; all data can be lost.
+  - Expect broken UI (blank Control Center, solid dock, Maps crashes, etc.).
+  - The 26.6.2 ramdisk + 27.x Data workaround is unstable; the phone can
+    reset while /mnt2 is mounted, so do the mount + install in one pass.
+
+STEP 1 — ENTER PWNED DFU  (THE ONLY MANUAL STEP)
+  a. Connect the RP2350 board and the iPhone.
+  b. Put the iPhone 11 into DFU (Power + Volume Down, 10s).
+  c. Run your usbliter8 pwn flow.
+  d. Now just run:
+
+       pwnrd
+
+     pwnrd waits for the device, then does the rest by itself.
+
+  Optional sanity check (pwnrd does this for you):
+       cd ~/ICH_A12_plus_Ramdisk
+       ./tools/darwin/irecovery -q
+
+     You must see:
+       MODE: DFU
+       PWND: usbliter8
+       PRODUCT: iPhone12,1
+       MODEL: n104ap
+       CPID: 0x8030
+
+STEP 2 — DOWNLOAD / BUILD THE iOS 26.6.2 RAMDISK
+  Automated:
+       pwnrd prepare
+
+  Manual:
+       cd ~/ICH_A12_plus_Ramdisk
+       ./build.sh --build 23G90 --with-fw --kpf-set ios18
+
+  Stage the 27.0.1 RestoreSEP into the 26.6.2 chain (required on a 27.x
+  device; otherwise the SEP handoff fails/panics). Back up the 26.6.2 one
+  FIRST, then overwrite it:
+
+       cp bootchain/{CHAIN_2662}/sep-firmware.img4 \\
+          bootchain/{CHAIN_2662}/sep-firmware.img4.original
+       cp bootchain/{CHAIN_2701}/sep-firmware.img4 \\
+          bootchain/{CHAIN_2662}/sep-firmware.img4
+
+STEP 3 — BOOT THE RAMDISK
+  Automated:
+       pwnrd boot
+
+  Manual:
+       cd ~/ICH_A12_plus_Ramdisk
+       BOOTCHAIN_NAME={CHAIN_2662} ./boot.sh
+
+  Wait for the ICH logo and verbose text. Normal USB must re-enumerate as
+  Recovery; boot.sh waits for it. If it stalls, unplug/replug once.
+
+STEP 4 — SSH IN
+       cd ~/ICH_A12_plus_Ramdisk
+       ./tools/darwin/iproxy 2222 22 &
+       ./tools/darwin/sshpass -p alpine /usr/bin/ssh \\
+         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \\
+         -p 2222 root@localhost
+
+  Password: alpine
+
+  (If iproxy says "waiting for connection", keep it running; the ramdisk is
+  still booting.)
+
+STEP 5 — MOUNT ONLY WHAT IS NEEDED, THEN /mnt2
+  In the SSH session:
+
+       mkdir -p /mnt1 /mnt2 /mnt6 /mnt7
+
+       # System, Preboot, xART (read-write)
+       /sbin/mount_apfs /dev/disk1s1 /mnt1
+       /sbin/mount_apfs /dev/disk1s6 /mnt6
+       /sbin/mount_apfs /dev/disk1s3 /mnt7
+
+       # SEP gigalocker + runtime SEP firmware
+       /usr/libexec/seputil --gigalocker-init
+       SEP="/mnt6/$(cat /mnt6/active)/usr/standalone/firmware/sep-firmware.img4"
+       /usr/sbin/nvram oblit-inprogress=1 rev=2
+       /usr/libexec/seputil --load "$SEP"
+       /usr/sbin/nvram -d oblit-inprogress
+       /usr/sbin/nvram -d oblit-inprogres
+
+       # Data volume (on this iOS 27 layout it is disk1s8, NOT disk1s2)
+       /sbin/mount_apfs /dev/disk1s8 /mnt2
+       /sbin/mount | grep /mnt2
+       ls /mnt2
+
+       # remove the temporary mounts; xART stays busy (SEP gigalocker)
+       /sbin/umount /mnt1
+       /sbin/umount /mnt6
+
+  If the partition numbers differ, discover them with:
+       for d in /dev/disk1s1 /dev/disk1s2 /dev/disk1s3 /dev/disk1s4 \\
+                /dev/disk1s5 /dev/disk1s6 /dev/disk1s7 /dev/disk1s8; do
+         printf "%s: " "$d"
+         /System/Library/Filesystems/apfs.fs/apfs.util -p "$d"
+       done
+
+STEP 6 — CREATE FeatureFlags AND WRITE Global.plist
+  Automated:
+       pwnrd install-flags
+
+  Manual (from the Mac, outside the SSH session):
+       sshpass -p alpine /usr/bin/ssh \\
+         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \\
+         -p 2222 root@localhost \\
+         'mkdir -p /mnt2/preferences/FeatureFlags'
+
+       sshpass -p alpine /usr/bin/ssh \\
+         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \\
+         -p 2222 root@localhost \\
+         'cat > /mnt2/preferences/FeatureFlags/Global.plist' \\
+         < ~/Projects/pwnrd-prealpha/Global.plist
+
+       sshpass -p alpine /usr/bin/ssh \\
+         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \\
+         -p 2222 root@localhost \\
+         'chmod 755 /mnt2/preferences /mnt2/preferences/FeatureFlags; \\
+          chmod 644 /mnt2/preferences/FeatureFlags/Global.plist; \\
+          ls -l /mnt2/preferences/FeatureFlags'
+
+  Also keep a copy on the Mac:
+       cp ~/Projects/pwnrd-prealpha/Global.plist ~/Desktop/Global.plist
+
+STEP 7 — REBOOT
+       sync; /sbin/reboot
+
+  Or hold Power + Volume Up. After it boots normal iOS the flags apply.
+  Expect broken/odd UI; that is part of the experiment.
+
+STEP 8 — REVERT
+  Easiest: pwnrd menu -> FeatureFlags -> revert to the previous Global.plist
+  (it mounts /mnt2 and can reboot for you).
+  Or by hand: re-enter the ramdisk, mount /mnt2 again (steps 1-5), then:
+       cp /mnt2/preferences/FeatureFlags/Global.plist.bak \\
+          /mnt2/preferences/FeatureFlags/Global.plist
+       sync; /sbin/reboot
+  If there is no .bak, delete the file and reboot:
+       rm /mnt2/preferences/FeatureFlags/Global.plist
+       sync; /sbin/reboot
+
+TROUBLESHOOTING
+  - Phone disappears from USB while mounting /mnt2:
+      That is the known instability of booting a 26.6.2 ramdisk against a
+      27.x Data volume. The phone reset, not necessarily bricked. Re-enter
+      pwned DFU, boot again, and do mount + install in one pass.
+  - SSH connection reset:
+      The ramdisk reset. Re-enter pwned DFU and retry.
+  - build.sh says "device must be pwned with usbliter8":
+      Re-run the usbliter8 pwn flow; MODE must be DFU and PWND usbliter8.
+  - mount_apfs fails on Data:
+      Do NOT try random partitions. Run the apfs.util role scan and use the
+      device whose role is exactly "Data".
+"""
+
+
+def manual() -> None:
+    print(MANUAL)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _deploy_opts(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--rebuild", action="store_true")
+    sp.add_argument("--global-plist", default=str(DEFAULT_GLOBAL_PLIST))
+    sp.add_argument("--desktop-dir", default=str(DESKTOP_DEFAULT))
+    sp.add_argument("--boot-timeout", type=int, default=600)
+    sp.add_argument("--ssh-timeout", type=int, default=180)
+    sp.add_argument("--no-reboot", action="store_true",
+                    help="leave the phone in the ramdisk after installing")
+    sp.add_argument("--yes", action="store_true",
+                    help="skip the I UNDERSTAND prompt (automation)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--repo", help="path to the ICH_A12_plus_Ramdisk checkout")
+    common.add_argument("--port", type=int, default=2222,
+                        help="local SSH port for iproxy (default 2222)")
+    common.add_argument("--no-banner", action="store_true",
+                        help="suppress the big warning banner")
+    common.add_argument("--force", action="store_true",
+                        help="allow a non-iPhone-11 target (dangerous)")
+    common.add_argument("--wait-timeout", type=int, default=600,
+                        help="seconds to wait for pwned DFU (default 600)")
+
+    p = argparse.ArgumentParser(
+        prog=APP,
+        description=f"{APP} {VERSION} ({CODENAME}) — iPhone 11 ramdisk + "
+                    "FeatureFlags installer. PRE-ALPHA. READ THE WARNINGS.",
+        epilog="Just run: pwnrd   (the only manual step is pwned DFU). "
+               "Or run: pwnrd menu   (FeatureFlags, MobileGestalt, SSH shell). "
+               "Other commands: doctor, manual, prepare, boot, mount, "
+               "install-flags, reboot.",
+    )
+    p.add_argument("--version", action="version",
+                   version=f"{APP} {VERSION} ({CODENAME})")
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+
+    sp = sub.add_parser("doctor", parents=[common],
+                        help="check host tools, repo, bootchain, plist, device")
+    sp.set_defaults(func=lambda a: doctor(find_repo(a.repo)))
+
+    sp = sub.add_parser("prepare", parents=[common],
+                        help="download/build the iOS 26.6.2 ramdisk and stage the 27.0.1 SEP")
+    sp.add_argument("--rebuild", action="store_true", help="force a rebuild")
+    sp.set_defaults(func=lambda a: prepare(find_repo(a.repo), a.rebuild, a.no_banner,
+                                           a.wait_timeout, a.force))
+
+    sp = sub.add_parser("boot", parents=[common],
+                        help="boot the 26.6.2 ramdisk (device must be in pwned DFU)")
+    sp.add_argument("--boot-timeout", type=int, default=600)
+    sp.set_defaults(func=lambda a: boot(find_repo(a.repo), a.boot_timeout, a.no_banner,
+                                        a.wait_timeout, a.force))
+
+    sp = sub.add_parser("mount", parents=[common],
+                        help="wait for SSH, unlock the SEP, mount /mnt2")
+    sp.add_argument("--ssh-timeout", type=int, default=180)
+    sp.set_defaults(func=lambda a: _cmd_mount(find_repo(a.repo), a))
+
+    sp = sub.add_parser("install-flags", aliases=["flags"], parents=[common],
+                        help="create /mnt2/preferences/FeatureFlags and write Global.plist")
+    sp.add_argument("--global-plist", default=str(DEFAULT_GLOBAL_PLIST))
+    sp.add_argument("--desktop-dir", default=str(DESKTOP_DEFAULT))
+    sp.add_argument("--ssh-timeout", type=int, default=60)
+    sp.set_defaults(func=lambda a: _cmd_install(find_repo(a.repo), a))
+
+    sp = sub.add_parser("deploy", aliases=["all", "run", "go"], parents=[common],
+                        help="ONE COMMAND: wait for pwned DFU, then build+boot+mount+install+reboot")
+    _deploy_opts(sp)
+    sp.set_defaults(func=lambda a: deploy(find_repo(a.repo), a))
+
+    sp = sub.add_parser("menu", aliases=["interactive", "ui"], parents=[common],
+                        help="interactive menu: FeatureFlags, MobileGestalt, SSH shell")
+    _deploy_opts(sp)
+    sp.set_defaults(func=lambda a: menu(find_repo(a.repo), a))
+
+    sp = sub.add_parser("reboot", parents=[common],
+                        help="reboot the phone out of the ramdisk")
+    sp.add_argument("--ssh-timeout", type=int, default=60)
+    sp.set_defaults(func=lambda a: _cmd_reboot(find_repo(a.repo), a))
+
+    sp = sub.add_parser("manual", parents=[common],
+                        help="print the full manual step-by-step instructions")
+    sp.set_defaults(func=lambda a: manual())
+
+    return p
+
+
+def _cmd_mount(repo: Path, args) -> None:
+    warn_banner(args.no_banner)
+    log(SHORT_WARNING, "warn")
+    ssh = Ssh(repo, args.port, connect_timeout=args.ssh_timeout)
+    try:
+        ssh.start()
+        mount_everything_needed(ssh)
+    finally:
+        ssh.close()
+
+
+def _cmd_install(repo: Path, args) -> None:
+    warn_banner(args.no_banner)
+    log(SHORT_WARNING, "warn")
+    ssh = Ssh(repo, args.port, connect_timeout=args.ssh_timeout)
+    try:
+        ssh.start()
+        install_flags(ssh, Path(args.global_plist), Path(args.desktop_dir))
+    finally:
+        ssh.close()
+
+
+def _cmd_reboot(repo: Path, args) -> None:
+    ssh = Ssh(repo, args.port, connect_timeout=args.ssh_timeout)
+    try:
+        ssh.start()
+        reboot(ssh)
+    finally:
+        ssh.close()
+
+
+def main(argv: list[str]) -> int:
+    # `pwnrd` with no subcommand (or just flags) runs the whole one-command flow.
+    if not argv:
+        argv = ["deploy"]
+    elif argv[0].startswith("-") and argv[0] not in ("-h", "--help", "--version"):
+        argv = ["deploy"] + argv
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "cmd", None):
+        print(WARNING)
+        parser.print_help()
+        return 0
+    if sys.platform != "darwin":
+        die("this tool requires macOS")
+    try:
+        args.func(args)
+    except ToolError as exc:
+        log(str(exc), "err")
+        return 1
+    except KeyboardInterrupt:
+        log("interrupted", "warn")
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
