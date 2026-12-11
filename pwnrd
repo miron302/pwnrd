@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -32,6 +33,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 APP = "pwnrd"
@@ -46,14 +48,19 @@ VERSION_2662 = "26.6.2"
 BUILD_2662 = "23G90"
 CHAIN_2662 = f"{MODEL}-{VERSION_2662}-{BUILD_2662}-ramdisk"
 
-VERSION_2701 = "27.0.1"
-BUILD_2701 = "24A446"
-CHAIN_2701 = f"{MODEL}-{VERSION_2701}-{BUILD_2701}-ramdisk"
+# Fallback ramdisk for anything older than 26.6.2 (the SEP always comes from
+# the iPhone's actual installed iOS version).
+VERSION_260 = "26.0"
+CHAIN_260_PREFIX = f"{MODEL}-{VERSION_260}-"
+
+RAMDISK_FLOOR = VERSION_2662
 
 # where this script lives (project root)
 PROJECT = Path(__file__).resolve().parent
 DEFAULT_GLOBAL_PLIST = PROJECT / "Global.plist"
-DEFAULT_SEP_ASSET = PROJECT / "assets" / f"sep-firmware-{VERSION_2701}.img4"
+SEP_ASSET_DIR = PROJECT / "assets"
+IOS_CACHE = PROJECT / ".device_ios.json"
+IPSWME_API = f"https://api.ipsw.me/v4/device/{PRODUCT}?type=ipsw"
 
 SSH_PASSWORD = "alpine"
 DESKTOP_DEFAULT = Path.home() / "Desktop"
@@ -374,71 +381,297 @@ def sep_is_staged(chain: Path, asset: Path) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# prepare
+# installed iOS version detection
 # ---------------------------------------------------------------------------
 
-def ensure_sep_asset(repo: Path, asset: Path, wait_timeout: int = 600,
-                     force: bool = False) -> None:
-    asset.parent.mkdir(parents=True, exist_ok=True)
-    if asset.is_file() and asset.stat().st_size > 0:
+def version_key(version: str) -> tuple:
+    parts = [int(p) for p in re.findall(r"\d+", version or "")][:3]
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def sep_asset(version: str) -> Path:
+    return SEP_ASSET_DIR / f"sep-firmware-{version}.img4"
+
+
+def sep_asset_versions() -> list:
+    versions = []
+    for path in SEP_ASSET_DIR.glob("sep-firmware-*.img4"):
+        match = re.fullmatch(r"sep-firmware-(\d+(?:\.\d+){1,2})\.img4", path.name)
+        if match and path.stat().st_size > 0:
+            versions.append(match.group(1))
+    return sorted(versions, key=version_key)
+
+
+def read_ios_cache() -> dict:
+    try:
+        data = json.loads(IOS_CACHE.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_ios_cache(version: str, build: str | None = None) -> None:
+    if not version:
         return
-
-    built = repo / "bootchain" / CHAIN_2701 / "sep-firmware.img4"
-    if built.is_file() and built.stat().st_size > 0:
-        log(f"copying {VERSION_2701} RestoreSEP from local bootchain", "step")
-        shutil.copy2(built, asset)
-        return
-
-    log(f"{VERSION_2701} SEP asset missing; building the {VERSION_2701} chain "
-        f"(downloads the {BUILD_2701} components)", "warn")
-    wait_for_pwned_dfu(repo, wait_timeout, force)
-    run_stream(["./build.sh", "--build", BUILD_2701, "--with-fw", "--kpf-set", "ios27"],
-               cwd=repo, timeout=3600)
-    built = repo / "bootchain" / CHAIN_2701 / "sep-firmware.img4"
-    if not built.is_file():
-        raise ToolError(f"build finished but {built} is missing")
-    shutil.copy2(built, asset)
+    try:
+        IOS_CACHE.write_text(json.dumps({"version": version,
+                                         "build": build or ""}, indent=2) + "\n")
+    except OSError as exc:
+        log(f"could not save the detected iOS version: {exc}", "warn")
 
 
-def prepare(repo: Path, rebuild: bool = False, no_banner: bool = True,
-            wait_timeout: int = 600, force: bool = False) -> None:
-    warn_banner(no_banner)
-    chain = repo / "bootchain" / CHAIN_2662
-    asset = DEFAULT_SEP_ASSET
+def _ideviceinfo(exe: str, udid: str | None, key: str) -> str:
+    cmd = [exe] + (["-u", udid] if udid else []) + ["-k", key]
+    try:
+        p = subprocess.run(cmd, timeout=15, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL)
+    except Exception:
+        return ""
+    return p.stdout.decode(errors="replace").strip()
 
-    if rebuild or not chain_ready(chain):
-        log(f"building/downloading iOS {VERSION_2662} ({BUILD_2662}) ramdisk", "step")
-        log("this downloads the IPSW components and can take several minutes", "info")
-        wait_for_pwned_dfu(repo, wait_timeout, force)
-        run_stream(["./build.sh", "--build", BUILD_2662, "--with-fw", "--kpf-set", "ios18"],
-                   cwd=repo, timeout=3600)
+
+def usb_ios_info() -> tuple | None:
+    """ProductVersion/BuildVersion over usbmuxd (only while iOS is booted)."""
+    exe = shutil.which("ideviceinfo")
+    if not exe:
+        return None
+
+    # Several iDevices can be plugged in; only trust the iPhone 11.
+    udids: list = []
+    id_exe = shutil.which("idevice_id")
+    if id_exe:
+        try:
+            udids = subprocess.run([id_exe, "-l"], timeout=10,
+                                   stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL
+                                   ).stdout.decode().split()
+        except Exception:
+            udids = []
+
+    for udid in (udids or [None]):
+        if _ideviceinfo(exe, udid, "ProductType") != PRODUCT:
+            continue
+        version = _ideviceinfo(exe, udid, "ProductVersion")
+        build = _ideviceinfo(exe, udid, "BuildVersion")
+        if re.fullmatch(r"\d+(\.\d+){1,2}", version):
+            return version, build or None
+    return None
+
+
+def detect_ios_version(ios_version: str | None = None,
+                       ios_build: str | None = None,
+                       interactive: bool = True) -> tuple:
+    """Installed iOS version: flag > USB (ideviceinfo) > cache > prompt."""
+    if ios_version:
+        log(f"target iOS {ios_version} (from --ios-version)", "info")
+        return ios_version, ios_build
+
+    detected = usb_ios_info()
+    if detected:
+        version, build = detected
+        write_ios_cache(version, build)
+        log(f"detected installed iOS {version}"
+            + (f" ({build})" if build else "") + " over USB", "ok")
+        return version, build
+
+    cache = read_ios_cache()
+    if cache.get("version"):
+        version = cache["version"]
+        log(f"remembered installed iOS {version}"
+            + (f" ({cache['build']})" if cache.get("build") else "")
+            + " from a previous run", "info")
+        return version, cache.get("build") or ios_build
+
+    available = sep_asset_versions()
+    if interactive and sys.stdin.isatty():
+        default = available[-1] if available else VERSION_2662
+        answer = input(f"iOS installed on the iPhone [{default}]: ").strip()
+        return (answer or default), ios_build
+    if available:
+        version = available[-1]
+        log("could not detect the installed iOS version (device not visible in "
+            f"iOS); assuming {version} from {sep_asset(version).name}", "warn")
+        return version, ios_build
+    die("could not detect the installed iOS version.\n"
+        "    Boot the phone into iOS and connect it once, pass --ios-version X.Y.Z,\n"
+        "    or add a SEP asset for that version.")
+
+
+def ipsw_firmware(version: str | None = None, build: str | None = None) -> dict:
+    try:
+        with urllib.request.urlopen(IPSWME_API, timeout=30) as response:
+            data = json.load(response)
+    except Exception as exc:
+        raise ToolError(f"could not query ipsw.me: {exc}") from exc
+    firmwares = data.get("firmwares", [])
+    for fw in firmwares:
+        if build and fw.get("buildid") == build:
+            return fw
+    for fw in firmwares:
+        if version and fw.get("version") == version:
+            return fw
+    raise ToolError(f"ipsw.me has no firmware for {PRODUCT} "
+                    f"version={version or '?'} build={build or '?'}")
+
+
+# ---------------------------------------------------------------------------
+# prepare (ramdisk + matching SEP)
+# ---------------------------------------------------------------------------
+
+def find_ramdisk_chain(repo: Path, version: str) -> Path | None:
+    for chain in sorted((repo / "bootchain").glob(f"{MODEL}-{version}-*-ramdisk")):
+        if chain_ready(chain):
+            return chain
+    return None
+
+
+def ramdisk_chain_path(repo: Path, version: str) -> Path:
+    if version_key(version) >= version_key(RAMDISK_FLOOR):
+        return repo / "bootchain" / CHAIN_2662
+    found = find_ramdisk_chain(repo, VERSION_260)
+    return found or repo / "bootchain" / f"{CHAIN_260_PREFIX}pending-ramdisk"
+
+
+def ensure_ramdisk_chain(repo: Path, version: str, rebuild: bool = False,
+                         wait_timeout: int = 600, force: bool = False) -> Path:
+    chain = ramdisk_chain_path(repo, version)
+    if not rebuild and chain_ready(chain):
+        log(f"using existing ramdisk: {chain.name}", "ok")
+        return chain
+
+    if version_key(version) >= version_key(RAMDISK_FLOOR):
+        build_args = ["--build", BUILD_2662]
+        target = VERSION_2662
     else:
-        log(f"using existing iOS {VERSION_2662} ramdisk: {chain.name}", "ok")
-
+        build_args = ["--version", VERSION_260]
+        target = VERSION_260
+    log(f"building/downloading the iOS {target} ramdisk for an iPhone running "
+        f"iOS {version}", "step")
+    log("this downloads the IPSW components and can take several minutes", "info")
+    wait_for_pwned_dfu(repo, wait_timeout, force)
+    run_stream(["./build.sh", *build_args, "--with-fw", "--kpf-set", "ios18"],
+               cwd=repo, timeout=3600)
+    chain = find_ramdisk_chain(repo, target) or chain
     if not chain_ready(chain):
         raise ToolError(f"bootchain is incomplete: {chain}")
+    return chain
 
-    ensure_sep_asset(repo, asset, wait_timeout, force)
 
-    # Stage the 27.0.1 RestoreSEP into the 26.6.2 bootchain. This is the fix for
-    # the SEP handoff on a 27.x device booting a 26.x ramdisk.
+def fetch_sep_from_ipsw(repo: Path, firmware: dict, asset: Path) -> None:
+    """Download just the RestoreSEP from an IPSW and wrap it with the IM4M."""
+    url = firmware["url"]
+    build = firmware.get("buildid") or "unknown"
+    version = firmware.get("version") or "?"
+    cache = repo / "cache" / f"{PRODUCT}-{build}"
+    cache.mkdir(parents=True, exist_ok=True)
+    pzb = tool_path(repo, "pzb")
+    img4 = tool_path(repo, "img4")
+
+    manifest = cache / "BuildManifest.plist"
+    if not manifest.is_file() or manifest.stat().st_size == 0:
+        log(f"downloading the iOS {version} BuildManifest", "step")
+        run_capture([pzb, "-g", "BuildManifest.plist", url], cwd=cache,
+                    timeout=600, quiet=True)
+
+    with manifest.open("rb") as f:
+        data = plistlib.load(f)
+    identity = next((item for item in data.get("BuildIdentities", [])
+                     if item.get("Info", {}).get("DeviceClass") == MODEL), None)
+    if identity is None:
+        raise ToolError(f"BuildManifest for iOS {version} has no {MODEL} identity")
+    sep_path = (identity.get("Manifest", {}).get("RestoreSEP", {})
+                .get("Info", {}).get("Path"))
+    if not sep_path:
+        raise ToolError(f"the iOS {version} IPSW has no RestoreSEP component")
+
+    sep_im4p = cache / Path(sep_path).name
+    if not sep_im4p.is_file() or sep_im4p.stat().st_size == 0:
+        log(f"downloading the iOS {version} RestoreSEP", "step")
+        run_capture([pzb, "-g", sep_path, url], cwd=cache, timeout=900,
+                    quiet=True)
+
+    im4m = repo / "resources" / f"IM4M_{CPID}"
+    if not im4m.is_file():
+        raise ToolError(f"missing IM4M ticket: {im4m}")
+    asset.parent.mkdir(parents=True, exist_ok=True)
+    tmp = asset.with_name(asset.name + ".tmp")
+    run_capture([img4, "-i", sep_im4p, "-o", tmp, "-M", im4m], timeout=120,
+                quiet=True)
+    tmp.replace(asset)
+
+
+def ensure_sep_asset(repo: Path, version: str, build: str | None = None,
+                     wait_timeout: int = 600, force: bool = False) -> Path:
+    asset = sep_asset(version)
+    if asset.is_file() and asset.stat().st_size > 0:
+        log(f"using SEP for iOS {version}: {asset.name}", "ok")
+        return asset
+
+    for chain in sorted((repo / "bootchain").glob(f"{MODEL}-{version}-*-ramdisk")):
+        staged = chain_sep_version(chain)
+        if staged and staged != version:
+            continue  # that chain was repurposed for another iOS version
+        built = chain / "sep-firmware.img4"
+        if built.is_file() and built.stat().st_size > 0:
+            log(f"copying the iOS {version} RestoreSEP from {chain.name}", "step")
+            asset.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(built, asset)
+            return asset
+
+    firmware = ipsw_firmware(version=version, build=build)
+    log(f"fetching the iOS {version} ({firmware.get('buildid')}) RestoreSEP "
+        f"from the IPSW", "step")
+    fetch_sep_from_ipsw(repo, firmware, asset)
+    if not asset.is_file() or asset.stat().st_size == 0:
+        raise ToolError(f"failed to create SEP asset: {asset}")
+    log(f"SEP for iOS {version}: {asset.name} "
+        f"({human_size(asset.stat().st_size)}, {sha256(asset)[:16]}...)", "ok")
+    return asset
+
+
+def chain_sep_version(chain: Path) -> str | None:
+    marker = chain / "sep-version.txt"
+    if marker.is_file():
+        return marker.read_text().strip() or None
+    return None
+
+
+def stage_sep(chain: Path, asset: Path, version: str) -> None:
     target = chain / "sep-firmware.img4"
     backup = chain / "sep-firmware.img4.original"
     if target.is_file() and not sep_is_staged(chain, asset):
         if not backup.exists():
             shutil.copy2(target, backup)
-            log(f"backed up original SEP -> {backup.name}", "info")
+            log(f"backed up the original SEP -> {backup.name}", "info")
     if not sep_is_staged(chain, asset):
         shutil.copy2(asset, target)
-        log(f"staged {VERSION_2701} RestoreSEP into {chain.name}", "step")
+        log(f"staged the iOS {version} RestoreSEP into {chain.name}", "step")
     else:
-        log(f"SEP already staged: {VERSION_2701} RestoreSEP", "ok")
+        log(f"SEP already staged: iOS {version} RestoreSEP", "ok")
+    (chain / "sep-version.txt").write_text(version + "\n")
 
-    (repo / ".last_bootchain").write_text(CHAIN_2662 + "\n")
 
+def prepare(repo: Path, rebuild: bool = False, no_banner: bool = True,
+            wait_timeout: int = 600, force: bool = False,
+            ios_version: str | None = None, ios_build: str | None = None,
+            interactive: bool = True) -> tuple:
+    warn_banner(no_banner)
+    version, build = detect_ios_version(ios_version, ios_build, interactive)
+    chain = ensure_ramdisk_chain(repo, version, rebuild, wait_timeout, force)
+    asset = ensure_sep_asset(repo, version, build, wait_timeout, force)
+    stage_sep(chain, asset, version)
+
+    (repo / ".last_bootchain").write_text(chain.name + "\n")
+
+    ramdisk_version = (VERSION_2662 if version_key(version) >= version_key(RAMDISK_FLOOR)
+                       else VERSION_260)
+    target = chain / "sep-firmware.img4"
     log(f"ready: {chain}", "ok")
-    log(f"  SEP: {target.name} = {VERSION_2701} RestoreSEP "
-        f"({human_size(target.stat().st_size)}, {sha256(target)[:16]}...)", "info")
+    log(f"  ramdisk: iOS {ramdisk_version}   SEP: iOS {version}"
+        + (f" ({build})" if build else ""), "info")
+    log(f"  {target.name}: {human_size(target.stat().st_size)}, "
+        f"{sha256(target)[:16]}...", "info")
+    return version, build, chain
 
 
 # ---------------------------------------------------------------------------
@@ -446,19 +679,23 @@ def prepare(repo: Path, rebuild: bool = False, no_banner: bool = True,
 # ---------------------------------------------------------------------------
 
 def boot(repo: Path, timeout: int = 600, no_banner: bool = True,
-         wait_timeout: int = 600, force: bool = False) -> None:
+         wait_timeout: int = 600, force: bool = False,
+         ios_version: str | None = None, ios_build: str | None = None) -> None:
     warn_banner(no_banner)
     log(SHORT_WARNING, "warn")
+    version, build = detect_ios_version(ios_version, ios_build)
+
+    chain = ramdisk_chain_path(repo, version)
+    if not chain_ready(chain) or chain_sep_version(chain) != version:
+        log("ramdisk/SEP not ready for this iOS version; running prepare first", "step")
+        _, _, chain = prepare(repo, no_banner=True, wait_timeout=wait_timeout,
+                              force=force, ios_version=version,
+                              ios_build=build)
+
     wait_for_pwned_dfu(repo, wait_timeout, force)
-
-    chain = repo / "bootchain" / CHAIN_2662
-    if not chain_ready(chain) or not sep_is_staged(chain, DEFAULT_SEP_ASSET):
-        log("bootchain/SEP not ready; running prepare first", "step")
-        prepare(repo, no_banner=True, wait_timeout=wait_timeout, force=force)
-
     env = os.environ.copy()
-    env["BOOTCHAIN_NAME"] = CHAIN_2662
-    log(f"booting {CHAIN_2662} (this takes about a minute)", "step")
+    env["BOOTCHAIN_NAME"] = chain.name
+    log(f"booting {chain.name} (this takes about a minute)", "step")
     run_stream(["./boot.sh"], cwd=repo, env=env, timeout=timeout)
     log("bootx sent — the phone should show the ICH logo and verbose text", "ok")
     log("next: pwnrd mount (or just use pwnrd for the whole flow)", "info")
@@ -619,13 +856,12 @@ class Ssh:
 # apfs.util -p prints exactly the APFS role string on iOS (mount_ich strcmp()s
 # it, which is how it locates System/Data/Preboot/xART). On this iOS 27 layout
 # Data is disk1s8 and disk1s2 is role "User", so never hardcode disk1s2.
+# Globs (not a fixed list) because partition numbers can shift between iOS
+# versions. No coreutils in the ramdisk: no tr/awk, only shell + sed.
 SCAN_ROLES = r"""
-for d in /dev/disk1s1 /dev/disk1s2 /dev/disk1s3 /dev/disk1s4 /dev/disk1s5 \
-         /dev/disk1s6 /dev/disk1s7 /dev/disk1s8 \
-         /dev/disk0s1s1 /dev/disk0s1s2 /dev/disk0s1s3 /dev/disk0s1s4 \
-         /dev/disk0s1s5 /dev/disk0s1s6 /dev/disk0s1s7 /dev/disk0s1s8; do
+for d in /dev/disk1s* /dev/disk0s1s*; do
     [ -e "$d" ] || continue
-    r=$(/System/Library/Filesystems/apfs.fs/apfs.util -p "$d" 2>/dev/null | tr '\n' ' ')
+    r=$(/System/Library/Filesystems/apfs.fs/apfs.util -p "$d" 2>/dev/null)
     echo "PWNRD_ROLE $d $r"
 done
 """
@@ -730,11 +966,32 @@ echo "PWNRD: loading SEP $SEP"
 /usr/sbin/nvram -d oblit-inprogres 2>/dev/null || true
 
 echo "PWNRD: mounting Data"
-/sbin/mount | grep -q ' on /mnt2 ' || /sbin/mount_apfs {q['Data']} /mnt2
+CUR=$(/sbin/mount | grep ' on /mnt2 ' || true)
+case "$CUR" in
+    "") ;;
+    "{q['Data']} "*) echo "PWNRD: /mnt2 already has {q['Data']}" ;;
+    *) echo "PWNRD: /mnt2 is mounted from another device, unmounting: $CUR" >&2
+       /sbin/umount /mnt2 2>/dev/null || true ;;
+esac
+if /sbin/mount | grep -q ' on /mnt2 '; then
+    case "$(/sbin/mount | grep ' on /mnt2 ')" in
+        "{q['Data']} "*) ;;
+        *) echo "PWNRD: could not unmount the stale /mnt2 mount" >&2; exit 14 ;;
+    esac
+else
+    /sbin/mount_apfs {q['Data']} /mnt2
+fi
 /sbin/mount | grep ' on /mnt2 '
 
-[ -d /mnt2/root ]   || {{ echo "PWNRD: /mnt2/root missing" >&2; exit 12; }}
-[ -d /mnt2/mobile ] || {{ echo "PWNRD: /mnt2/mobile missing" >&2; exit 13; }}
+if [ ! -d /mnt2/root ] || [ ! -d /mnt2/mobile ]; then
+    echo "PWNRD: /mnt2 does not look like the Data volume (root/mobile missing)" >&2
+    echo "PWNRD: mounted device: {q['Data']}" >&2
+    /sbin/mount | grep ' on /mnt2 ' || true
+    ls /mnt2 2>/dev/null || true
+    echo "PWNRD: unmounting /mnt2 without writing anything" >&2
+    /sbin/umount /mnt2 2>/dev/null || true
+    exit 12
+fi
 [ -d /mnt2/containers/Data/System ] || echo "PWNRD: note: /mnt2/containers/Data/System missing (unexpected but not fatal)"
 
 # prove it is writable, then clean up the temporary mounts
@@ -750,6 +1007,15 @@ echo "PWNRD_MOUNT_OK"
     if "PWNRD_MOUNT_OK" not in out:
         raise ToolError("mount sequence did not finish cleanly")
     log("/mnt2 is mounted read-write (xART remains mounted: SEP gigalocker pins it)", "ok")
+
+    # Cache what the phone itself reports; it is authoritative over ideviceinfo.
+    match = re.search(r"PWNRD: installed OS (\S+) \((\S+)\)", out)
+    if match:
+        version, build = match.group(1), match.group(2)
+        write_ios_cache(version, build)
+        log(f"phone's installed iOS: {version} ({build})", "ok")
+        return version, build
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -904,21 +1170,34 @@ def deploy(repo: Path, args) -> None:
     log("the only manual step is pwned DFU — pwnrd does the rest", "info")
 
     wait = getattr(args, "wait_timeout", 600)
+
+    # Detect while iOS may still be running; DFU has no filesystem to read it.
+    version, build = detect_ios_version(getattr(args, "ios_version", None),
+                                        getattr(args, "ios_build", None))
+    log(f"installed iOS: {version}" + (f" ({build})" if build else "")
+        + f" -> ramdisk {VERSION_2662 if version_key(version) >= version_key(RAMDISK_FLOOR) else VERSION_260}"
+        + f", SEP {version}", "info")
+
     wait_for_pwned_dfu(repo, wait, args.force)
 
-    prepare(repo, rebuild=args.rebuild, no_banner=True,
-            wait_timeout=wait, force=args.force)
+    _, _, chain = prepare(repo, rebuild=args.rebuild, no_banner=True,
+                          wait_timeout=wait, force=args.force,
+                          ios_version=version, ios_build=build)
 
     # a cold build can take minutes; make sure the phone is still there
     wait_for_pwned_dfu(repo, wait, args.force)
 
     boot(repo, timeout=args.boot_timeout, no_banner=True,
-         wait_timeout=wait, force=args.force)
+         wait_timeout=wait, force=args.force,
+         ios_version=version, ios_build=build)
 
     ssh = Ssh(repo, args.port, connect_timeout=args.ssh_timeout)
     try:
         ssh.start()
-        mount_everything_needed(ssh)
+        installed = mount_everything_needed(ssh)
+        if installed and installed[0] != version:
+            log(f"the phone reports iOS {installed[0]} but the ramdisk/SEP were "
+                f"chosen for {version}; re-run pwnrd if this was wrong", "warn")
         install_flags(ssh, Path(args.global_plist), Path(args.desktop_dir))
         if not args.no_reboot:
             reboot(ssh)
@@ -1203,6 +1482,7 @@ def menu(repo: Path, args) -> None:
 
         _submenu("Advanced ramdisk", [
             ("mount the partitions automatically", mount_only),
+            ("show the APFS volumes/roles", lambda: with_ssh(print_roles, mount=False)),
             ("mount + open the SSH shell (root@localhost -p 2222 / alpine)",
              shell_mounted),
             ("open the SSH shell without mounting", shell_only),
@@ -1216,7 +1496,8 @@ def menu(repo: Path, args) -> None:
         "3": (gestalt_menu, False),
         "4": (advanced_menu, False),
         "5": (lambda: boot(repo, args.boot_timeout, True,
-                           args.wait_timeout, args.force), True),
+                           args.wait_timeout, args.force,
+                           args.ios_version, args.ios_build), True),
         "6": (lambda: with_ssh(_reboot_and_wait, mount=False), True),
         "7": (lambda: doctor(repo), True),
         "8": (manual, True),
@@ -1276,22 +1557,41 @@ def doctor(repo: Path) -> None:
 
     chain = repo / "bootchain" / CHAIN_2662
     if chain_ready(chain):
-        log(f"{CHAIN_2662}: OK", "ok")
+        staged = chain_sep_version(chain)
+        log(f"{CHAIN_2662}: OK"
+            + (f" (SEP: iOS {staged})" if staged else ""), "ok")
     else:
         log(f"{CHAIN_2662}: missing/incomplete", "warn")
 
-    if DEFAULT_SEP_ASSET.is_file():
-        log(f"SEP asset {DEFAULT_SEP_ASSET.name}: OK "
-            f"({human_size(DEFAULT_SEP_ASSET.stat().st_size)}, "
-            f"{sha256(DEFAULT_SEP_ASSET)[:16]}...)", "ok")
+    chain260 = find_ramdisk_chain(repo, VERSION_260)
+    if chain260:
+        log(f"{chain260.name}: OK", "ok")
     else:
-        log(f"SEP asset {DEFAULT_SEP_ASSET.name}: missing", "err")
+        log(f"iOS {VERSION_260} ramdisk: not built yet "
+            f"(built on demand for iOS < {RAMDISK_FLOOR})", "info")
 
-    if chain_ready(chain) and DEFAULT_SEP_ASSET.is_file():
-        if sep_is_staged(chain, DEFAULT_SEP_ASSET):
-            log(f"SEP staged in {CHAIN_2662}: 27.0.1 RestoreSEP", "ok")
-        else:
-            log("SEP not staged yet: run pwnrd prepare", "warn")
+    assets = sep_asset_versions()
+    if assets:
+        for version in assets:
+            path = sep_asset(version)
+            log(f"SEP asset {path.name}: OK "
+                f"({human_size(path.stat().st_size)}, "
+                f"{sha256(path)[:16]}...)", "ok")
+    else:
+        log("no SEP assets yet (run prepare with the phone running iOS once)", "warn")
+
+    cache = read_ios_cache()
+    if cache.get("version"):
+        log(f"last detected iOS: {cache['version']}"
+            + (f" ({cache['build']})" if cache.get("build") else ""), "info")
+    else:
+        log("no remembered iOS version yet (detected over USB or on first mount)",
+            "info")
+
+    info = usb_ios_info()
+    if info:
+        log(f"iOS over USB right now: {info[0]}"
+            + (f" ({info[1]})" if info[1] else ""), "ok")
 
     try:
         with DEFAULT_GLOBAL_PLIST.open("rb") as f:
@@ -1329,10 +1629,29 @@ HOW TO USE (ONE COMMAND)
        pwnrd
 
   Type I UNDERSTAND once. pwnrd waits for pwned DFU, then performs STEPS
-  2-7 automatically: build/download the ramdisk, stage the 27.0.1 SEP,
-  boot, unlock + mount Data, install Global.plist, and reboot to iOS.
-  The steps below document exactly what the tool does (for debugging, or
-  if you prefer to do it by hand).
+  2-7 automatically: detect the installed iOS, pick the ramdisk, stage the
+  matching SEP, boot, unlock + mount Data, install Global.plist, and reboot
+  to iOS. The steps below document exactly what the tool does (for
+  debugging, or if you prefer to do it by hand).
+
+VERSION DETECTION (automatic)
+  pwnrd uses the iOS version actually installed on the iPhone:
+
+    - detected over USB with ideviceinfo while iOS is running, or
+    - remembered from the last run (.device_ios.json), or
+    - read from the mounted System volume once the ramdisk is up, or
+    - given by hand: --ios-version 26.7.2 [--ios-build 24A446]
+
+  It then picks:
+
+    installed >= 26.6.2  ->  iOS 26.6.2 ramdisk (23G90)
+    installed <  26.6.2  ->  iOS 26.0   ramdisk (built on demand)
+    SEP                  ->  RestoreSEP of the INSTALLED iOS version
+                             (assets/sep-firmware-<version>.img4; fetched
+                             from the IPSW if missing)
+
+  This is what makes a 27.x phone work with a 26.x ramdisk: the ramdisk is
+  old, but the SEP matches the phone.
 
 MENU (INTERACTIVE, OPTIONAL)
        pwnrd menu
@@ -1404,22 +1723,32 @@ STEP 1 — ENTER PWNED DFU  (THE ONLY MANUAL STEP)
        MODEL: n104ap
        CPID: 0x8030
 
-STEP 2 — DOWNLOAD / BUILD THE iOS 26.6.2 RAMDISK
+STEP 2 — PICK THE RAMDISK + SEP FOR THE INSTALLED iOS
   Automated:
        pwnrd prepare
 
-  Manual:
-       cd ~/ICH_A12_plus_Ramdisk
-       ./build.sh --build 23G90 --with-fw --kpf-set ios18
+  The ramdisk and SEP are chosen from the installed iOS version:
+       >= 26.6.2  -> 26.6.2 ramdisk (23G90)
+       <  26.6.2  -> 26.0 ramdisk (built on demand)
+       SEP        -> the installed version's RestoreSEP
 
-  Stage the 27.0.1 RestoreSEP into the 26.6.2 chain (required on a 27.x
-  device; otherwise the SEP handoff fails/panics). Back up the 26.6.2 one
-  FIRST, then overwrite it:
+  Manual (example: phone on 27.2.1):
+       cd ~/ICH_A12_plus_Ramdisk
+       # 26.6.2 ramdisk (already built)
+       ./build.sh --build 23G90 --with-fw --kpf-set ios18
+       # SEP for the phone's real version (this builds that chain)
+       ./build.sh --version 27.2.1 --with-fw --kpf-set ios27
+
+  Then back up the ramdisk chain's SEP and copy the matching one in:
 
        cp bootchain/{CHAIN_2662}/sep-firmware.img4 \\
           bootchain/{CHAIN_2662}/sep-firmware.img4.original
-       cp bootchain/{CHAIN_2701}/sep-firmware.img4 \\
+       cp bootchain/n104ap-27.2.1-*/sep-firmware.img4 \\
           bootchain/{CHAIN_2662}/sep-firmware.img4
+
+  For a phone below 26.6.2 use the 26.0 chain as the ramdisk
+  (./build.sh --version 26.0 --with-fw --kpf-set ios18) and do the same
+  SEP swap into it. `pwnrd prepare` does all of this by itself.
 
 STEP 3 — BOOT THE RAMDISK
   Automated:
@@ -1427,7 +1756,7 @@ STEP 3 — BOOT THE RAMDISK
 
   Manual:
        cd ~/ICH_A12_plus_Ramdisk
-       BOOTCHAIN_NAME={CHAIN_2662} ./boot.sh
+       BOOTCHAIN_NAME=<the chain chosen above> ./boot.sh
 
   Wait for the ICH logo and verbose text. Normal USB must re-enumerate as
   Recovery; boot.sh waits for it. If it stalls, unplug/replug once.
@@ -1567,6 +1896,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="allow a non-iPhone-11 target (dangerous)")
     common.add_argument("--wait-timeout", type=int, default=600,
                         help="seconds to wait for pwned DFU (default 600)")
+    common.add_argument("--ios-version",
+                        help="installed iOS version (default: detect over USB or remember it)")
+    common.add_argument("--ios-build",
+                        help="installed iOS build number (optional, e.g. 24A446)")
 
     p = argparse.ArgumentParser(
         prog=APP,
@@ -1586,21 +1919,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=lambda a: doctor(find_repo(a.repo)))
 
     sp = sub.add_parser("prepare", parents=[common],
-                        help="download/build the iOS 26.6.2 ramdisk and stage the 27.0.1 SEP")
+                        help="detect the installed iOS, then build the matching ramdisk + SEP")
     sp.add_argument("--rebuild", action="store_true", help="force a rebuild")
     sp.set_defaults(func=lambda a: prepare(find_repo(a.repo), a.rebuild, a.no_banner,
-                                           a.wait_timeout, a.force))
+                                           a.wait_timeout, a.force,
+                                           a.ios_version, a.ios_build))
 
     sp = sub.add_parser("boot", parents=[common],
-                        help="boot the 26.6.2 ramdisk (device must be in pwned DFU)")
+                        help="boot the matching ramdisk (device must be in pwned DFU)")
     sp.add_argument("--boot-timeout", type=int, default=600)
     sp.set_defaults(func=lambda a: boot(find_repo(a.repo), a.boot_timeout, a.no_banner,
-                                        a.wait_timeout, a.force))
+                                        a.wait_timeout, a.force,
+                                        a.ios_version, a.ios_build))
 
     sp = sub.add_parser("mount", parents=[common],
                         help="wait for SSH, unlock the SEP, mount /mnt2")
     sp.add_argument("--ssh-timeout", type=int, default=180)
     sp.set_defaults(func=lambda a: _cmd_mount(find_repo(a.repo), a))
+
+    sp = sub.add_parser("roles", parents=[common],
+                        help="list the APFS volumes/roles visible from the ramdisk")
+    sp.add_argument("--ssh-timeout", type=int, default=60)
+    sp.set_defaults(func=lambda a: _cmd_roles(find_repo(a.repo), a))
 
     sp = sub.add_parser("install-flags", aliases=["flags"], parents=[common],
                         help="create /mnt2/preferences/FeatureFlags and write Global.plist")
@@ -1638,6 +1978,32 @@ def _cmd_mount(repo: Path, args) -> None:
     try:
         ssh.start()
         mount_everything_needed(ssh)
+    finally:
+        ssh.close()
+
+
+def print_roles(ssh: Ssh) -> None:
+    """Show every APFS role the ramdisk can see (no mounting, no writing)."""
+    _, out = ssh.run(SCAN_ROLES, timeout=60)
+    found = 0
+    for line in out.splitlines():
+        if not line.startswith("PWNRD_ROLE "):
+            continue
+        parts = line.split(None, 2)
+        raw = parts[2] if len(parts) > 2 else ""
+        role = _canon_role(raw)
+        if role:
+            found += 1
+        print(f"  {parts[1]:20s} {role or ('(' + ' '.join(raw.split()) + ')')}")
+    if not found:
+        log("no APFS roles were reported; do not guess partitions", "warn")
+
+
+def _cmd_roles(repo: Path, args) -> None:
+    ssh = Ssh(repo, args.port, connect_timeout=args.ssh_timeout)
+    try:
+        ssh.start()
+        print_roles(ssh)
     finally:
         ssh.close()
 

@@ -6,11 +6,14 @@ and mounts the live Data volume, and installs a `FeatureFlags/Global.plist`
 that disables Liquid Glass ("Solarium") to bring back the iOS 18 style UI.
 
 It is a wrapper around the [ICH_A12_plus_Ramdisk](../ICH_A12_plus_Ramdisk)
-toolchain (`build.sh` / `boot.sh` / `tools/darwin/*`).
+toolchain (`build.sh` / `boot.sh` / `tools/darwin/*`). It also has an
+interactive menu (`pwnrd menu`) to apply/revert the FeatureFlags, edit
+MobileGestalt values, and open an SSH shell on the booted ramdisk.
 
 **One command.** Put the phone in pwned DFU, run `./pwnrd`, and it does the
-rest: download/build the ramdisk, boot it, mount Data, install the flags, and
-reboot to iOS. Nothing else is manual except the typed `I UNDERSTAND` warning.
+rest: detect the installed iOS, build/download the matching ramdisk, stage the
+matching SEP, boot it, mount Data, install the flags, and reboot to iOS.
+Nothing else is manual except the typed `I UNDERSTAND` warning.
 
 > **Name:** `pwnrd` = "pwned". Version `0.1.0-dev`, codename `pre-alpha`.
 > This is software you run on a phone you can afford to lose.
@@ -61,13 +64,14 @@ reboot to iOS. Nothing else is manual except the typed `I UNDERSTAND` warning.
 
 ## Why it works (and why it is weird)
 
-* The installed OS on the test device is **iOS 27.0.1 (24A446)**, but the
-  only ramdisk that boots on this A13 is the **iOS 26.6.2 (23G90)** ramdisk.
-* Booting a 26.x ramdisk with the 26.x `RestoreSEP` **cannot unlock the
-  27.x Data volume**: `mount_apfs` on the Data volume resets the phone.
-* The fix: stage the **27.0.1 `RestoreSEP`** into the 26.6.2 bootchain, so
-  `boot.sh` loads it with `irecv -c rsepfirmware` and the runtime SEP
-  firmware loaded from Preboot is the 27.0.1 one.
+* The installed iOS version is **detected automatically** (USB, cache, or the
+  mounted System volume), but the only ramdisk that boots on this A13 is the
+  **iOS 26.6.2 (23G90)** ramdisk (or **26.0** on phones older than 26.6.2).
+* Booting a 26.x ramdisk with the 26.x `RestoreSEP` **cannot unlock a newer
+  Data volume**: `mount_apfs` on the Data volume resets the phone.
+* The fix: stage the **`RestoreSEP` of the installed iOS version** into the
+  ramdisk bootchain, so `boot.sh` loads it with `irecv -c rsepfirmware` and
+  the SEP matches the phone, not the ramdisk.
 * The APFS layout on iOS 27 is `disk1s1 System`, `disk1s2 User`,
   `disk1s3 xART`, `disk1s6 Preboot`, `disk1s8 Data`. **Data is `disk1s8`,
   not `disk1s2`.** The tool discovers roles with `apfs.util -p` instead of
@@ -90,6 +94,7 @@ reboot to iOS. Nothing else is manual except the typed `I UNDERSTAND` warning.
 | USB-A → Lightning cable | USB-C adapters are flaky with pwned DFU. |
 | ICH checkout | `~/ICH_A12_plus_Ramdisk` (or pass `--repo`). |
 | Python deps | Installed once by `./setup.sh` in the ICH checkout. |
+| libimobiledevice (optional) | `ideviceinfo` lets pwnrd detect the iOS version while the phone is booted in iOS. Without it, pwnrd uses the remembered version or `--ios-version`. |
 
 The tool looks for the checkout at `~/ICH_A12_plus_Ramdisk`,
 `~/Projects/ICH_A12_plus_Ramdisk`, `$PWNRD_REPO`, `$ICH_REPO`, or `--repo`.
@@ -118,18 +123,38 @@ The **only** manual step is pwned DFU. Then run the tool and walk away:
 ./pwnrd
 ```
 
-It prints the warning, asks you to type `I UNDERSTAND` once, then **waits for
-pwned DFU** (polling `irecovery`), and after that does everything by itself:
+It prints the warning, asks you to type `I UNDERSTAND` once, works out which
+iOS the phone runs (see below), then **waits for pwned DFU** (polling
+`irecovery`). After that it does everything by itself:
 
-1. downloads/builds the iOS **26.6.2** ramdisk (if missing),
-2. stages the iOS **27.0.1** `RestoreSEP` into the 26.6.2 bootchain,
+1. picks the ramdisk: **26.6.2** if the phone is on 26.6.2+, otherwise **26.0**
+   (built on demand),
+2. stages the **SEP of the phone's actual iOS version** into that ramdisk
+   chain (fetching only the RestoreSEP from the IPSW if needed),
 3. boots the ramdisk,
 4. waits for SSH, mounts System/Preboot/xART, initializes the gigalocker,
-   loads the 27.0.1 SEP, mounts `/mnt2`, and verifies it is writable,
+   loads the SEP, mounts `/mnt2`, and verifies it is writable,
 5. creates `/mnt2/preferences/FeatureFlags/` and writes `Global.plist`
-   (backing up any existing file to `Global.plist.bak`),
+   (keeping the original as `Global.plist.bak`),
 6. copies `Global.plist` to `~/Desktop/Global.plist`,
 7. reboots back to iOS and waits for the ramdisk to disappear.
+
+### Version detection
+
+The tool targets the iOS version actually installed on the iPhone:
+
+| Installed iOS | Ramdisk | SEP |
+|---|---|---|
+| 26.6.2 or newer | iOS 26.6.2 (23G90) | installed version |
+| older than 26.6.2 | iOS 26.0 (built on demand) | installed version |
+
+Detection order: `--ios-version` flag → `ideviceinfo` over USB (phone booted in
+iOS) → `.device_ios.json` from a previous run → prompt (interactive) or the
+newest SEP asset. Once the ramdisk is mounted, the version read from the
+System volume is authoritative and is remembered. SEP assets live in
+`assets/sep-firmware-<version>.img4`; a missing one is fetched from the IPSW
+(BuildManifest + RestoreSEP only, not the whole IPSW) and wrapped with the
+device IM4M.
 
 So the full procedure is:
 
@@ -184,17 +209,18 @@ Commands:
 
 | Command | What it does |
 |---|---|
-| `pwnrd` (or `pwnrd run` / `go` / `deploy`) | **ONE COMMAND**: wait for pwned DFU → build → boot → mount → install → reboot. |
+| `pwnrd` (or `pwnrd run` / `go` / `deploy`) | **ONE COMMAND**: detect the iOS → wait for pwned DFU → prepare ramdisk + SEP → boot → mount → install → reboot. |
 | `pwnrd menu` (or `interactive` / `ui`) | Interactive menu: FeatureFlags, MobileGestalt, advanced SSH shell. |
-| `pwnrd doctor` | Diagnose host tools, repo, bootchain, SEP, plist, device. |
-| `pwnrd prepare [--rebuild]` | Download/build 26.6.2 ramdisk + stage 27.0.1 SEP. |
-| `pwnrd boot` | Wait for pwned DFU, then boot the staged ramdisk. |
+| `pwnrd doctor` | Diagnose host tools, repo, bootchains, SEP assets, plist, device. |
+| `pwnrd prepare [--rebuild]` | Detect the installed iOS, build the matching ramdisk + SEP. |
+| `pwnrd boot` | Detect the installed iOS, prepare if needed, then boot the ramdisk. |
 | `pwnrd mount` | Wait for SSH, unlock the SEP, mount `/mnt2`. |
 | `pwnrd install-flags [--global-plist P]` | Write FeatureFlags (auto-mounts if needed). |
 | `pwnrd reboot` | Reboot the phone out of the ramdisk. |
 | `pwnrd manual` | Print the full step-by-step manual. |
 
 Useful flags: `--repo PATH`, `--port 2222`, `--force` (non-iPhone-11),
+`--ios-version X.Y.Z` / `--ios-build BUILD` (skip detection),
 `--no-banner`, `--wait-timeout`, `--boot-timeout`, `--ssh-timeout`,
 `--yes` (skip the typed confirmation, for automation), `--no-reboot`.
 
@@ -245,7 +271,7 @@ MODEL: n104ap
 CPID: 0x8030
 ```
 
-### Step 2 — Download/build the iOS 26.6.2 ramdisk
+### Step 2 — Pick the ramdisk + SEP for the installed iOS
 
 Done automatically by `./pwnrd` (or run it alone):
 
@@ -253,29 +279,32 @@ Done automatically by `./pwnrd` (or run it alone):
 pwnrd prepare
 ```
 
-Manual:
+It detects the installed iOS and chooses:
+
+- **26.6.2 ramdisk** if the phone is on 26.6.2 or newer, otherwise a
+  **26.0 ramdisk** (built on demand),
+- the **`RestoreSEP` of the installed iOS version**.
+
+Manual (example: phone on 27.2.1):
 
 ```sh
 cd ~/ICH_A12_plus_Ramdisk
-./build.sh --build 23G90 --with-fw --kpf-set ios18
+./build.sh --build 23G90 --with-fw --kpf-set ios18       # 26.6.2 ramdisk
+./build.sh --version 27.2.1 --with-fw --kpf-set ios27    # SEP source
 ```
 
-This downloads the 26.6.2 IPSW components and stages
-`bootchain/n104ap-26.6.2-23G90-ramdisk/`. The device must stay in pwned DFU.
-
-Then stage the **27.0.1 RestoreSEP** into that chain. Back up the 26.6.2 SEP
-**first**, then overwrite it:
+Then back up the ramdisk chain's SEP and copy the matching one in:
 
 ```sh
 cp bootchain/n104ap-26.6.2-23G90-ramdisk/sep-firmware.img4 \
    bootchain/n104ap-26.6.2-23G90-ramdisk/sep-firmware.img4.original
-cp bootchain/n104ap-27.0.1-24A446-ramdisk/sep-firmware.img4 \
+cp bootchain/n104ap-27.2.1-*/sep-firmware.img4 \
    bootchain/n104ap-26.6.2-23G90-ramdisk/sep-firmware.img4
 ```
 
-(If you do not have the 27.0.1 chain, build it once with
-`./build.sh --build 24A446`, or let `pwnrd prepare` use the bundled
-`assets/sep-firmware-27.0.1.img4`.)
+For a phone below 26.6.2, use the 26.0 chain as the ramdisk
+(`./build.sh --version 26.0 --with-fw --kpf-set ios18`) and swap the SEP into
+that chain instead. `pwnrd prepare` does all of this by itself.
 
 ### Step 3 — Boot the ramdisk
 
@@ -321,7 +350,7 @@ mkdir -p /mnt1 /mnt2 /mnt6 /mnt7
 /sbin/mount_apfs /dev/disk1s6 /mnt6
 /sbin/mount_apfs /dev/disk1s3 /mnt7
 
-# SEP gigalocker + runtime SEP firmware (27.0.1 lives in Preboot)
+# SEP gigalocker + runtime SEP firmware (installed version lives in Preboot)
 /usr/libexec/seputil --gigalocker-init
 SEP="/mnt6/$(cat /mnt6/active)/usr/standalone/firmware/sep-firmware.img4"
 /usr/sbin/nvram oblit-inprogress=1 rev=2
@@ -400,7 +429,10 @@ Expect odd/broken UI; that is part of the experiment.
 
 ### Step 8 — Revert
 
-Re-enter the ramdisk and mount `/mnt2` again (Steps 1–5), then:
+Easiest: `pwnrd menu` → FeatureFlags → revert to the previous Global.plist
+(it mounts `/mnt2` for you and offers to reboot).
+
+Or by hand: re-enter the ramdisk and mount `/mnt2` again (Steps 1–5), then:
 
 ```sh
 cp /mnt2/preferences/FeatureFlags/Global.plist.bak \
@@ -428,6 +460,10 @@ sync; /sbin/reboot
 | `umount /mnt7` says "Resource busy" | Expected. The SEP gigalocker pins xART. |
 | Phone stuck in the ramdisk | Hold Power + Volume Up to force restart, then restore with Finder if needed. |
 | UI is broken | Expected. Restore `Global.plist.bak` or delete `Global.plist` and reboot. |
+| Wrong iOS version detected | Pass `--ios-version X.Y.Z`, or delete `.device_ios.json`. The version read from the mounted System volume is authoritative and overwrites the cache. |
+| `ideviceinfo` not found | Optional. Install libimobiledevice, or pass `--ios-version` / keep the phone connected in iOS once. |
+| SEP download fails | Needs network + the repo's `pzb`/`img4` and `resources/IM4M_0x8030`. Alternatively build that iOS chain with `./build.sh --version X.Y.Z` and copy its `sep-firmware.img4` to `assets/sep-firmware-X.Y.Z.img4`. |
+| iOS 26.0 ramdisk build is slow | Normal: it downloads a full IPSW's components. It requires pwned DFU, like any `build.sh` run. |
 
 **Never run `seputil --securitymode`** as part of this flow; on the test device
 it reset the phone immediately without helping the mount.
@@ -441,10 +477,14 @@ pwnrd-prealpha/
 ├── pwnrd                       # the CLI (Python 3, stdlib only)
 ├── Global.plist                # FeatureFlags payload (bundled)
 ├── assets/
-│   └── sep-firmware-27.0.1.img4  # 27.0.1 RestoreSEP used for the handoff
+│   ├── README.txt
+│   ├── sep-firmware-27.0.1.img4  # SEP cache, one file per installed iOS
+│   └── sep-firmware-27.2.1.img4
+├── .device_ios.json            # last detected installed iOS (generated)
 └── README.md
 ```
 
 The tool never modifies your ICH checkout permanently except for:
-`bootchain/n104ap-26.6.2-23G90-ramdisk/sep-firmware.img4` (the 27.0.1 SEP,
-original backed up as `sep-firmware.img4.original`) and `.last_bootchain`.
+the chosen ramdisk chain's `sep-firmware.img4` (the installed version's SEP,
+original backed up as `sep-firmware.img4.original`), its `sep-version.txt`
+marker, and `.last_bootchain`.
