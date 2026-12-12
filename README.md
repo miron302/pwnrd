@@ -1,9 +1,9 @@
-# pwnrd — pre-alpha
+# pwnrd
 
-`pwnrd 0.1.0-dev` is a **developer-preview / early-beta** command line tool that
-boots an SSH ramdisk on an iPhone 11 (`iPhone12,1` / `n104ap` / A13), unlocks
-and mounts the live Data volume, and installs a `FeatureFlags/Global.plist`
-that disables Liquid Glass ("Solarium") to bring back the iOS 18 style UI.
+`pwnrd` is a command line tool that boots an SSH ramdisk on an iPhone 11
+(`iPhone12,1` / `n104ap` / A13), unlocks and mounts the live Data volume, and
+installs a `FeatureFlags/Global.plist` that disables Liquid Glass ("Solarium")
+to bring back the iOS 18 style UI.
 
 It is a wrapper around the [ICH_A12_plus_Ramdisk](../ICH_A12_plus_Ramdisk)
 toolchain (`build.sh` / `boot.sh` / `tools/darwin/*`). It also has an
@@ -15,7 +15,7 @@ rest: detect the installed iOS, build/download the matching ramdisk, stage the
 matching SEP, boot it, mount Data, install the flags, and reboot to iOS.
 Nothing else is manual except the typed `I UNDERSTAND` warning.
 
-> **Name:** `pwnrd` = "pwned". Version `0.1.0-dev`, codename `pre-alpha`.
+> **Name:** `pwnrd` = "pwned". Version `0.1.0`.
 > This is software you run on a phone you can afford to lose.
 
 ---
@@ -24,7 +24,7 @@ Nothing else is manual except the typed `I UNDERSTAND` warning.
 
 ```
 +----------------------------------------------------------------------------+
-|  pwnrd 0.1.0-dev  --  PRE-ALPHA / DEVELOPER PREVIEW / NO WARRANTY          |
+|  pwnrd 0.1.0                                                               |
 +----------------------------------------------------------------------------+
 |                                                                            |
 |  THIS TOOL MODIFIES THE LIVE DATA VOLUME OF AN IPHONE.                     |
@@ -187,29 +187,62 @@ device action mounts the partitions by itself, so there are no manual mount
 steps:
 
 ```
-  1) Deploy everything (boot ramdisk, apply the iOS 18 UI, reboot)
+  1) Deploy everything (boot ramdisk, apply flags, reboot)
   2) FeatureFlags (apply / revert / show)
-  3) MobileGestalt (Dynamic Island, Apple Intelligence, spoof model, custom keys)
-  4) Advanced: mount partitions + SSH shell (root / alpine)
-  5) Boot the ramdisk (needs pwned DFU)
-  6) Reboot to iOS
-  7) Doctor
-  8) Manual
-  9) DFU instructions / enter Recovery
-  0) Quit
+  3) Dangerous / Experimental / Advanced
+  4) Boot the ramdisk (needs pwned DFU)
+  5) Reboot to iOS
+  6) DFU / Recovery help
+  0) Exit
 ```
 
 - **FeatureFlags** applies the bundled (or a custom) `Global.plist`, reverts to
   the previous one (`Global.plist.bak`), or shows what is installed.
-- **MobileGestalt** edits `CacheExtra` in
-  `/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`
-  (under `/mnt2`): Dynamic Island, Apple Intelligence, device-model spoofing,
-  arbitrary keys, and dumping/applying the whole plist to/from the Mac. The
-  first write keeps a `.pwnrd.bak`; the menu can restore it. iOS 26.2+
-  hardens MobileGestalt, so some edits may not take effect on iOS 27.
-- **Advanced** mounts System/Preboot/xART, unlocks the SEP, mounts `/mnt2`,
-  and then drops you into `ssh root@localhost -p 2222` (password `alpine`).
-  There are also shell-only and reboot entries.
+- **Dangerous / Experimental / Advanced** groups the risky tools and the
+  reference pages:
+  - **MobileGestalt editing** (see below),
+  - **Advanced ramdisk** (mount / unmount, APFS roles, SSH shell as
+    `root@localhost -p 2222`, password `alpine`),
+  - **Boot Purple Mode**: boots a diagnostics bootchain you stage yourself at
+    `bootchain/n104ap-purple-<build>-ramdisk/` (pwnrd does not ship one; a
+    DCSD/diagnostic-cable setup cannot be replaced in software),
+  - **Edit SysCFG**: asks you to type `I AGREE`, then opens a SysCfg dump editor,
+  - **Manual instructions** (`pwnrd manual`),
+  - **Doctor** (`pwnrd doctor`).
+
+### MobileGestalt
+
+Edits `CacheExtra` in
+`/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`
+(under `/mnt2`): Dynamic Island, Apple Intelligence, device-model spoofing,
+arbitrary keys, and dumping/applying the whole plist to/from the Mac. The
+first write keeps a `.pwnrd.bak`; the menu can restore it.
+
+> ⚠️ **Heavily experimental.** Direct edits of the cache often don't stick
+> on iOS 26.2+ (including 27.x). Working editors on those versions rely on
+> runtime sandbox escapes (`bad_query` / `worse_query`) while iOS is
+> booted; pwnrd edits the file offline from the ramdisk and does not
+> implement those bypasses. Editing can also break boot or the UI. Keep
+> the backup and be ready to restore it.
+
+### SysCFG editor
+
+`Edit SysCFG` (or `pwnrd syscfg [FILE]`, default `~/Desktop/syscfg.bin`)
+requires typing `I AGREE`, because a wrong byte in SysCfg can make the phone
+unbootable and a normal restore may not recover it. It edits a SysCfg **dump
+on the Mac**, keeping a timestamped backup:
+
+```
+show [OFFSET [LENGTH]]   hex + ASCII
+fields                   printable ASCII strings with offsets
+get OFFSET LENGTH        bytes at an offset
+set OFFSET HEXBYTES      overwrite bytes
+str OFFSET TEXT          overwrite with ASCII
+find TEXT  |  diff  |  save  |  quit
+```
+
+Writing the dump back to the phone needs Purple Mode and your purple SysCfg
+tool; pwnrd does not implement the device-side SysCfg protocol.
 
 Commands:
 
@@ -223,8 +256,11 @@ Commands:
 | `pwnrd boot` | Detect the installed iOS, prepare if needed, then boot the ramdisk. |
 | `pwnrd mount` | Wait for SSH, unlock the SEP, mount `/mnt2`. |
 | `pwnrd roles` | List the APFS volumes/roles visible from the ramdisk (no mounting). |
-| `pwnrd dfu` | DFU instructions; in a terminal it runs a timed helper (4s ready → 4s hold Volume Down + Side → 10s hold Volume Down). `--no-timer` prints text only. |
+| `pwnrd unmount` | Unmount `/mnt2` (xART and the loaded SEP stay). |
+| `pwnrd dfu` | DFU instructions; in a terminal it runs a guided helper (5 s ready → 5 s hold Volume Down + Side → 10 s hold Volume Down) and starts polling for the device with 5 s left. `--no-timer` prints text only. |
 | `pwnrd recovery` | Put the iPhone into Recovery mode automatically (it must be running iOS). |
+| `pwnrd purple` | Boot a staged Purple Mode bootchain (`bootchain/n104ap-purple-*`). |
+| `pwnrd syscfg [FILE]` | Edit a SysCfg dump after typing `I AGREE` (default `~/Desktop/syscfg.bin`). |
 | `pwnrd install-flags [--global-plist P]` | Write FeatureFlags (auto-mounts if needed). |
 | `pwnrd reboot` | Reboot the phone out of the ramdisk. |
 | `pwnrd manual` | Print the full step-by-step manual. |
@@ -263,8 +299,9 @@ is at `~/ICH_A12_plus_Ramdisk`.
 2. Enter DFU on the iPhone 11: tap Volume Up, tap Volume Down, hold Side
    until the screen goes black, keep holding Side and press Volume Down for
    5 s, release Side and keep holding Volume Down ~10 s. (`./pwnrd dfu`
-   prints the same instructions and, in a terminal, runs a timed helper:
-   4s ready → 4s hold Volume Down + Side → 10s hold Volume Down.)
+   prints the same instructions and, in a terminal, runs a guided helper:
+   5s ready → 5s hold Volume Down + Side → 10s hold Volume Down, polling for
+   the device during the last 5 seconds.)
 3. Run your usbliter8 pwn flow.
 4. Run `./pwnrd` (it waits for the device and does the rest).
 
@@ -467,6 +504,25 @@ sync; /sbin/reboot
 
 ---
 
+## Stability (why it can still reset)
+
+The 26.6.2 ramdisk runs an old kernel against a 27.x Data volume and SEP, so a
+full fix is out of reach for pwnrd. What it does to reduce the risk:
+
+- loads the SEP only once per ramdisk session (marker `/tmp/.pwnrd_sep_ready`)
+  and skips `gigalocker-init` / SEP load again when that is already done;
+- unmounts `/mnt2` after each menu action (xART and the loaded SEP stay), so
+  long menu pauses no longer leave Data mounted;
+- reads long files resumably, keeping partial data across a reset;
+- writes plists atomically (temp + rename), so a reset cannot truncate them;
+- uses short SSH keepalives and reports where the phone ended up after a drop.
+
+What it cannot fix: a kernel panic in the old APFS/SEP stack. If the phone
+resets, only the current operation is lost: re-enter pwned DFU and retry; reads
+resume where they stopped. `pwnrd unmount` releases `/mnt2` by hand.
+
+---
+
 ## Troubleshooting
 
 | Symptom | Meaning / fix |
@@ -480,6 +536,7 @@ sync; /sbin/reboot
 | `seputil: Gigalocker initialization failed` | Stale/partial ramdisk session (often when a previous run left xART mounted). pwnrd retries once; if it still fails, reboot the phone (boot iOS once if possible), re-enter pwned DFU and retry. Nothing on Data is changed. |
 | Phone stuck in the ramdisk | Hold Power + Volume Up to force restart, then restore with Finder if needed. |
 | UI is broken | Expected. Restore `Global.plist.bak` or delete `Global.plist` and reboot. |
+| MobileGestalt edit has no effect | Expected on iOS 26.2+/27.x for offline edits: working editors there use runtime sandbox escapes (`bad_query` / `worse_query`), which pwnrd does not implement. Restore `.pwnrd.bak` if something breaks. |
 | Wrong iOS version detected | Pass `--ios-version X.Y.Z`, or delete `.device_ios.json`. The version read from the mounted System volume is authoritative and overwrites the cache. |
 | `ideviceinfo` not found | Optional. Install libimobiledevice, or pass `--ios-version` / keep the phone connected in iOS once. |
 | SEP download fails | Needs network + the repo's `pzb`/`img4` and `resources/IM4M_0x8030`. Alternatively build that iOS chain with `./build.sh --version X.Y.Z` and copy its `sep-firmware.img4` to `assets/sep-firmware-X.Y.Z.img4`. |

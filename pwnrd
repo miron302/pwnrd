@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-pwnrd — pre-alpha iPhone 11 (n104ap) ramdisk + FeatureFlags installer.
+pwnrd — iPhone 11 (n104ap) ramdisk + FeatureFlags installer.
 
 This is a *research* wrapper around the ICH_A12_plus_Ramdisk toolchain.
 It downloads/builds the iOS 26.6.2 SSH ramdisk, boots it on a pwned iPhone 11,
@@ -37,8 +37,7 @@ import urllib.request
 from pathlib import Path
 
 APP = "pwnrd"
-VERSION = "0.1.0-dev"
-CODENAME = "pre-alpha"
+VERSION = "0.1.0"
 
 PRODUCT = "iPhone12,1"
 MODEL = "n104ap"
@@ -148,7 +147,7 @@ def human_size(n: int) -> str:
 
 WARNING = r"""
 +----------------------------------------------------------------------------+
-|  pwnrd 0.1.0-dev  --  PRE-ALPHA / DEVELOPER PREVIEW / NO WARRANTY          |
+|  pwnrd 0.1.0                                                               |
 +----------------------------------------------------------------------------+
 |                                                                            |
 |  THIS TOOL MODIFIES THE LIVE DATA VOLUME OF AN IPHONE.                     |
@@ -176,8 +175,8 @@ WARNING = r"""
 """
 
 SHORT_WARNING = (
-    "pre-alpha research tool: modifies the live Data volume, can brick the "
-    "phone, and UI breakage is expected. Use only on hardware you own."
+    "modifies the live Data volume, can brick the phone, and UI breakage is "
+    "expected. Use only on hardware you own."
 )
 
 
@@ -291,11 +290,12 @@ def tool_path(repo: Path, name: str) -> Path:
     return path
 
 
-def device_state(repo: Path) -> dict:
+def device_state(repo: Path, timeout: float = 10) -> dict:
+    """Query irecovery. Use a short timeout while counting down."""
     irecovery = tool_path(repo, "irecovery")
     try:
         p = subprocess.run([str(irecovery), "-q"], stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=10)
+                           stderr=subprocess.DEVNULL, timeout=timeout)
     except Exception:
         return {}
     state: dict[str, str] = {}
@@ -369,8 +369,8 @@ CHECK
 TIMED HELPER
      pwnrd dfu
    In a terminal this counts down for you:
-     4s get ready -> 4s hold Volume Down + Side -> 10s hold Volume Down
-   (works best from Recovery mode or with the screen already black).
+     5s get ready -> 5s hold VOL DOWN + SIDE (Power) -> 10s hold VOL DOWN
+   It starts looking for the phone when 5 seconds are left in the last step.
    Use --no-timer to only print this text.
 
 THEN
@@ -397,62 +397,76 @@ WAIT_HELP = """
 """
 
 
-def _check_dfu(repo: Path) -> bool:
-    state = device_state(repo)
-    if (state.get("MODE") or "").upper() != "DFU":
-        return False
-    pwnd = state.get("PWND") or "none"
-    if sys.stdout.isatty():
-        sys.stdout.write("\r" + " " * 48 + "\r")
-        sys.stdout.flush()
-    log(f"DFU detected (PWND: {pwnd})", "ok")
-    if pwnd != "usbliter8":
-        log("now run your usbliter8 pwn flow", "info")
-    return True
+def _dfu_device(repo: Path | None) -> str:
+    if not repo:
+        return ""
+    # Short timeout: during a reboot irecovery can otherwise block for 10s
+    # per poll and the countdown looks frozen.
+    return (device_state(repo, timeout=1).get("MODE") or "").upper()
 
 
-def _countdown(seconds: int, label: str, repo: Path | None = None,
-               poll_from: int | None = None) -> bool:
-    """Count down in place on one line (TTY).
+def _dfu_countdown(seconds: int, repo: Path | None,
+                   poll_from: int | None = None) -> bool:
+    """Count down in place; poll for a DFU device once `poll_from` seconds remain.
 
-    With repo/poll_from, starts checking for a DFU device once `poll_from`
-    seconds are left. Returns True if DFU was detected.
+    Returns True as soon as the phone shows up in DFU mode.
     """
-    print(label, flush=True)
     for remaining in range(seconds, 0, -1):
-        sys.stdout.write(f"\r    {remaining}s ... ")
+        sys.stdout.write(f"\r    {remaining} ")
         sys.stdout.flush()
-        if poll_from is not None and remaining <= poll_from and repo:
-            if _check_dfu(repo):
-                return True
+        if (poll_from is not None and remaining <= poll_from
+                and _dfu_device(repo) == "DFU"):
+            sys.stdout.write("\r" + " " * 24 + "\r")
+            sys.stdout.flush()
+            log("found device in DFU mode", "ok")
+            return True
         time.sleep(1)
-    sys.stdout.write("\r" + " " * 48 + "\r")
+    sys.stdout.write("\r" + " " * 24 + "\r")
     sys.stdout.flush()
     return False
 
 
 def dfu_helper(timer: bool = True, repo: Path | None = None) -> None:
-    """Print DFU instructions, optionally walking through them with timers."""
-    print(DFU_INSTRUCTIONS)
-    if not (timer and sys.stdin.isatty() and sys.stdout.isatty()):
+    """Guided DFU entry: 5s ready, 5s hold Volume Down + Side, 10s Volume Down.
+
+    Starts looking for the device when 5 seconds are left in the last step.
+    """
+    interactive = timer and sys.stdin.isatty() and sys.stdout.isatty()
+    if not interactive:
+        print(DFU_INSTRUCTIONS)
         return
 
-    print(_c("33", "Timed DFU helper — follow the countdowns:"), flush=True)
-    _countdown(4, "Get ready: iPhone connected, fingers on Volume Down and Side ...")
-    _countdown(4, "NOW: hold Volume Down + Side (Power) ...")
-    detected = _countdown(
-        10, "Release Side. KEEP HOLDING Volume Down ...",
-        repo=repo, poll_from=5)
-    print()
-    if not detected and repo:
-        detected = _check_dfu(repo)
-    if detected:
-        log("done: the phone is in DFU", "ok")
-    else:
-        log("done: the screen should still be black", "ok")
-        log("check with: cd ~/ICH_A12_plus_Ramdisk && ./tools/darwin/irecovery -q"
-            "    (MODE: DFU)", "info")
-        log("if the Apple logo appeared, run the helper again", "warn")
+    print(_c("33", "DFU Mode Helper"))
+    print("* If you already know how to enter DFU, you may do it right now.")
+    print("* The phone may reboot during this - that is expected; keep holding")
+    print("  VOL DOWN until the last countdown ends.")
+    if not repo:
+        log("no ICH checkout found: counting down without DFU detection "
+            "(pass --repo to enable it)", "warn")
+
+    while True:
+        if _dfu_device(repo) == "DFU":
+            log("the phone is already in DFU", "ok")
+            return
+        print()
+        print("* Get ready ...")
+        _dfu_countdown(5, repo)
+        print("* Hold VOL DOWN + SIDE (Power) ...")
+        _dfu_countdown(5, repo)
+        print("* Release SIDE. Keep holding VOL DOWN ...")
+        detected = _dfu_countdown(10, repo, poll_from=5)
+        print()
+        if not detected and repo and _dfu_device(repo) == "DFU":
+            detected = True
+        if detected:
+            log("done: the phone is in DFU", "ok")
+            log("now run your usbliter8 pwn flow", "info")
+            return
+        log("done: no DFU device seen", "warn")
+        log("if the Apple logo appeared, let it boot and run the helper again",
+            "info")
+        if not _prompt("Retry? [Y/n] ", "y").lower().startswith("y"):
+            return
 
 
 def enter_recovery(repo: Path, args) -> None:
@@ -888,6 +902,58 @@ def boot(repo: Path, timeout: int = 600, no_banner: bool = True,
     log("next: pwnrd mount (or just use pwnrd for the whole flow)", "info")
 
 
+def find_purple_chain(repo: Path) -> Path | None:
+    """A staged Purple Mode / diagnostics bootchain, if the user has one."""
+    patterns = ("*purple*-ramdisk", "*-purple-*")
+    for pattern in patterns:
+        for chain in sorted((repo / "bootchain").glob(pattern)):
+            if chain_ready(chain):
+                return chain
+    return None
+
+
+PURPLE_HELP = """
+Purple Mode ("PurpleRestore" / diags) is a diagnostics environment, not a
+normal iOS mode. On A12/A13 it is booted from pwned DFU with a diagnostics
+ramdisk (e.g. usbliter8-diag), and SysCfg is reached through its serial
+console - usually a DCSD cable at 115200 baud (the usbserial=enabled
+boot-arg is reported not to work on A12/A13).
+
+The diag shell takes newline-terminated commands such as:
+    syscfg list                 dump every key
+    syscfg print <KEY>          read one key
+    syscfg add <KEY> <VALUE>    write/add a key
+    syscfg delete <KEY>         remove a key
+    nandsize                    show NAND size
+    reset                       reboot the device
+(pwnrd's SysCfg editor edits a dump of that data on the Mac.)
+
+pwnrd can boot a purple chain that YOU stage at:
+    bootchain/n104ap-purple-<build>-ramdisk/
+It does not ship a diagnostics ramdisk or a serial SysCfg client.
+"""
+
+
+def boot_purple(repo: Path, args) -> None:
+    chain = find_purple_chain(repo)
+    if not chain:
+        log("no Purple Mode bootchain is staged", "err")
+        print(PURPLE_HELP)
+        return
+    warn_banner(getattr(args, "no_banner", False))
+    log(SHORT_WARNING, "warn")
+    wait_for_pwned_dfu(repo, getattr(args, "wait_timeout", 600),
+                       getattr(args, "force", False))
+    env = os.environ.copy()
+    env["BOOTCHAIN_NAME"] = chain.name
+    log(f"booting Purple Mode chain {chain.name}", "step")
+    run_stream(["./boot.sh"], cwd=repo, env=env,
+               timeout=getattr(args, "boot_timeout", 600))
+    log("purple chain sent; the phone should now be in a diagnostics mode", "ok")
+    log("from there, dump SysCfg with your purple tool and use 'Edit SysCFG'",
+        "info")
+
+
 # ---------------------------------------------------------------------------
 # SSH tunnel
 # ---------------------------------------------------------------------------
@@ -1168,33 +1234,38 @@ if [ -f "$SV" ]; then
     echo "PWNRD: installed OS $VER ($BLD)  [this is the phone, not the ramdisk]"
 fi
 
-echo "PWNRD: gigalocker-init"
-if /sbin/mount | grep -q ' on /mnt7 '; then
-    echo "PWNRD: note: xART was already mounted (previous partial session?)"
-fi
-if ! /usr/libexec/seputil --gigalocker-init; then
-    echo "PWNRD: retrying gigalocker-init once" >&2
-    sleep 2
-    if ! /usr/libexec/seputil --gigalocker-init; then
-        echo "PWNRD: gigalocker-init failed twice." >&2
-        echo "PWNRD: reboot the phone (boot iOS once if possible), re-enter pwned" >&2
-        echo "PWNRD: DFU, and run pwnrd again. Nothing was changed on Data." >&2
-        exit 15
+if [ -f /tmp/.pwnrd_sep_ready ] && /sbin/mount | grep -q ' on /mnt7 '; then
+    echo "PWNRD: SEP already loaded in this ramdisk session; skipping gigalocker/SEP"
+else
+    echo "PWNRD: gigalocker-init"
+    if /sbin/mount | grep -q ' on /mnt7 '; then
+        echo "PWNRD: note: xART was already mounted (previous partial session?)"
     fi
-fi
+    if ! /usr/libexec/seputil --gigalocker-init; then
+        echo "PWNRD: retrying gigalocker-init once" >&2
+        sleep 2
+        if ! /usr/libexec/seputil --gigalocker-init; then
+            echo "PWNRD: gigalocker-init failed twice." >&2
+            echo "PWNRD: reboot the phone (boot iOS once if possible), re-enter pwned" >&2
+            echo "PWNRD: DFU, and run pwnrd again. Nothing was changed on Data." >&2
+            exit 15
+        fi
+    fi
 
-ACTIVE=$(cat /mnt6/active 2>/dev/null || true)
-SEP="/mnt6/$ACTIVE/usr/standalone/firmware/sep-firmware.img4"
-if [ ! -f "$SEP" ]; then
-    SEP=$(find /mnt6 -iname 'sep-firmware.img4' 2>/dev/null | head -1)
-fi
-[ -f "$SEP" ] || {{ echo "PWNRD: SEP firmware not found under /mnt6" >&2; exit 11; }}
-echo "PWNRD: loading SEP $SEP"
+    ACTIVE=$(cat /mnt6/active 2>/dev/null || true)
+    SEP="/mnt6/$ACTIVE/usr/standalone/firmware/sep-firmware.img4"
+    if [ ! -f "$SEP" ]; then
+        SEP=$(find /mnt6 -iname 'sep-firmware.img4' 2>/dev/null | head -1)
+    fi
+    [ -f "$SEP" ] || {{ echo "PWNRD: SEP firmware not found under /mnt6" >&2; exit 11; }}
+    echo "PWNRD: loading SEP $SEP"
 
-/usr/sbin/nvram oblit-inprogress=1 rev=2 2>/dev/null || true
-/usr/libexec/seputil --load "$SEP"
-/usr/sbin/nvram -d oblit-inprogress 2>/dev/null || true
-/usr/sbin/nvram -d oblit-inprogres 2>/dev/null || true
+    /usr/sbin/nvram oblit-inprogress=1 rev=2 2>/dev/null || true
+    /usr/libexec/seputil --load "$SEP"
+    /usr/sbin/nvram -d oblit-inprogress 2>/dev/null || true
+    /usr/sbin/nvram -d oblit-inprogres 2>/dev/null || true
+    touch /tmp/.pwnrd_sep_ready
+fi
 
 echo "PWNRD: mounting Data"
 CUR=$(/sbin/mount | grep ' on /mnt2 ' || true)
@@ -1283,6 +1354,20 @@ def data_is_mounted(ssh: Ssh) -> bool:
     _, out = ssh.run("/sbin/mount | grep ' on /mnt2 ' || true",
                      check=False, quiet=True)
     return "/mnt2" in out
+
+
+def unmount_data(ssh: Ssh) -> None:
+    """Release /mnt2; xART and the loaded SEP stay as they are."""
+    if not data_is_mounted(ssh):
+        return
+    _, out = ssh.run(
+        "sync; /sbin/umount /mnt2 2>/dev/null || true; "
+        "/sbin/mount | grep ' on /mnt2 ' || echo PWNRD_UNMOUNTED",
+        check=False, timeout=60)
+    if "PWNRD_UNMOUNTED" in out:
+        log("/mnt2 unmounted (xART/SEP stays loaded)", "ok")
+    else:
+        log("/mnt2 is busy; left mounted", "warn")
 
 
 def _ensure_mounted(ssh: Ssh) -> None:
@@ -1399,7 +1484,7 @@ def deploy(repo: Path, args) -> None:
     if not args.yes:
         confirm()
     log(SHORT_WARNING, "warn")
-    log(f"{APP} {VERSION} ({CODENAME}) — one-command deploy for {PRODUCT} / {MODEL}", "step")
+    log(f"{APP} {VERSION} — one-command deploy for {PRODUCT} / {MODEL}", "step")
     log("the only manual step is pwned DFU — pwnrd does the rest", "info")
 
     wait = getattr(args, "wait_timeout", 600)
@@ -1607,6 +1692,170 @@ def gestalt_edit(ssh: Ssh, sets: dict | None = None, removes: list | None = None
 
 
 # ---------------------------------------------------------------------------
+# SysCFG editor (dangerous)
+# ---------------------------------------------------------------------------
+
+SYSCFG_WARNING = """
++----------------------------------------------------------------------------+
+|  SysCFG EDITOR  --  THIS CAN BRICK THE PHONE                               |
++----------------------------------------------------------------------------+
+|  SysCfg holds factory data (serial number, model, region, MAC addresses,   |
+|  calibration). A wrong byte can make the phone unbootable, and a normal    |
+|  restore may NOT recover it.                                               |
+|                                                                            |
+|  This edits a SysCfg DUMP on the Mac. Writing it back to the phone needs   |
+|  Purple Mode and your purple SysCfg tool. Keep the original dump.          |
++----------------------------------------------------------------------------+
+"""
+
+SYSCFG_HELP = """
+commands:
+  show [OFFSET [LENGTH]]   hex + ASCII (default: 0 256)
+  fields                   printable ASCII strings with offsets
+  get OFFSET LENGTH        show bytes at an offset
+  set OFFSET HEXBYTES      overwrite, e.g.: set 0x40 31323334
+  str OFFSET TEXT          overwrite with ASCII text
+  find TEXT                search for ASCII text
+  diff                     list changed bytes vs the original
+  save                     write the file (backup is kept)
+  quit                     leave (asks if unsaved)
+Offsets accept decimal or 0x hex.
+"""
+
+
+def require_agreement() -> None:
+    print(SYSCFG_WARNING)
+    if not sys.stdin.isatty():
+        raise ToolError("refusing to edit SysCfg without an interactive "
+                        "I AGREE confirmation")
+    answer = input('Type "I AGREE" (all caps) to continue, anything else aborts: ')
+    if answer.strip() != "I AGREE":
+        raise ToolError("aborted (you did not type I AGREE)")
+
+
+def _hexdump(data: bytes, offset: int = 0, length: int = 256) -> None:
+    chunk = data[offset:offset + length]
+    for i in range(0, len(chunk), 16):
+        row = chunk[i:i + 16]
+        hexpart = " ".join(f"{b:02x}" for b in row)
+        text = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
+        print(f"  {offset + i:08x}  {hexpart:<47}  |{text}|")
+
+
+def _ascii_runs(data: bytes, minimum: int = 4) -> list:
+    runs = []
+    start = None
+    for i, b in enumerate(data + b"\x00"):
+        printable = 32 <= b < 127 or b == 9
+        if printable and start is None:
+            start = i
+        elif not printable and start is not None:
+            if i - start >= minimum:
+                runs.append((start, i - start,
+                             data[start:i].decode("ascii", "replace")))
+            start = None
+    return runs
+
+
+def _replace_bytes(data: bytearray, offset: int, new: bytes) -> None:
+    if offset < 0 or offset + len(new) > len(data):
+        raise ValueError(f"out of range: offset {offset:#x} + {len(new)} bytes "
+                         f"(file is {len(data)} bytes)")
+    data[offset:offset + len(new)] = new
+    log(f"wrote {len(new)} byte(s) at {offset:#x}", "ok")
+
+
+def syscfg_editor(path: Path) -> None:
+    path = path.expanduser()
+    if not path.is_file():
+        die(f"no SysCfg dump at {path}\n"
+            "    Dump it from the phone in Purple Mode first, then retry.")
+    original = path.read_bytes()
+    data = bytearray(original)
+    backup = path.with_name(path.name + ".bak."
+                            + time.strftime("%Y%m%d-%H%M%S"))
+    shutil.copy2(path, backup)
+    log(f"editing {path} ({human_size(len(data))})", "ok")
+    log(f"backup kept at {backup}", "info")
+    print(SYSCFG_HELP)
+
+    def changes() -> list:
+        return [i for i in range(min(len(original), len(data)))
+                if original[i] != data[i]]
+
+    while True:
+        try:
+            line = input("syscfg> ").strip()
+        except EOFError:
+            line = "quit"
+        if not line:
+            continue
+        cmd, _, rest = line.partition(" ")
+        cmd = cmd.lower()
+        try:
+            if cmd in ("q", "quit", "exit"):
+                if changes():
+                    try:
+                        answer = input("discard unsaved changes? [y/N] ")
+                    except EOFError:
+                        return
+                    if answer.strip().lower() != "y":
+                        continue
+                return
+            elif cmd in ("h", "help", "?"):
+                print(SYSCFG_HELP)
+            elif cmd in ("show", "hex", "dump"):
+                bits = rest.split()
+                offset = int(bits[0], 0) if bits else 0
+                length = int(bits[1], 0) if len(bits) > 1 else 256
+                _hexdump(bytes(data), offset, length)
+            elif cmd == "fields":
+                for offset, length, text in _ascii_runs(bytes(data)):
+                    print(f"  {offset:#08x}  {length:3d}  {text}")
+            elif cmd == "get":
+                offset, length = (int(x, 0) for x in rest.split()[:2])
+                chunk = bytes(data[offset:offset + length])
+                print("  hex:   " + chunk.hex())
+                print("  ascii: " + "".join(
+                    chr(b) if 32 <= b < 127 else "." for b in chunk))
+            elif cmd == "set":
+                bits = rest.split()
+                offset = int(bits[0], 0)
+                _replace_bytes(data, offset, bytes.fromhex("".join(bits[1:])))
+            elif cmd == "str":
+                offset_s, _, text = rest.partition(" ")
+                _replace_bytes(data, int(offset_s, 0), text.encode())
+            elif cmd == "find":
+                pos = bytes(data).find(rest.encode())
+                print("  not found" if pos < 0 else f"  found at {pos:#x}")
+            elif cmd == "diff":
+                changed = changes()
+                if not changed:
+                    print("  no changes")
+                for i in changed[:200]:
+                    print(f"  {i:#08x}: {original[i]:02x} -> {data[i]:02x}")
+                if len(changed) > 200:
+                    print(f"  ... {len(changed) - 200} more")
+            elif cmd == "save":
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_bytes(bytes(data))
+                tmp.replace(path)
+                log(f"saved {path} ({human_size(len(data))}, "
+                    f"{len(changes())} changed bytes)", "ok")
+                original = bytes(data)
+                log("write it back to the phone with your purple tool", "warn")
+            else:
+                log(f"unknown command: {cmd} (type help)", "warn")
+        except (ValueError, IndexError) as exc:
+            log(f"bad command: {exc}", "err")
+
+
+def edit_syscfg(args) -> None:
+    require_agreement()
+    syscfg_editor(Path(args.file))
+
+
+# ---------------------------------------------------------------------------
 # interactive menu
 # ---------------------------------------------------------------------------
 
@@ -1633,18 +1882,20 @@ def _pause() -> None:
         pass
 
 
-def _submenu(title: str, items: list) -> None:
+def _submenu(title: str, items: list, back_label: str = "Go back") -> None:
     first = True
     while True:
         if not first:
             _clear_screen()
         first = False
         print()
-        print(_c("36", f"== {title} =="))
+        print(_c("35", f"> {title}"))
+        print()
         for i, (label, _fn) in enumerate(items, 1):
-            print(f"  {i}) {label}")
-        print("  0) back")
-        choice = _prompt("> ")
+            print(f"  {i:2d}) {label}")
+        print(f"   0) {back_label}")
+        print()
+        choice = _prompt("Select an option: ")
         if choice in ("", "0", "b", "back", "q", "quit"):
             return
         if not (choice.isdigit() and 1 <= int(choice) <= len(items)):
@@ -1662,15 +1913,24 @@ def _submenu(title: str, items: list) -> None:
 def menu(repo: Path, args) -> None:
     warn_banner(args.no_banner)
     log(SHORT_WARNING, "warn")
-    log(f"{APP} {VERSION} ({CODENAME}) interactive menu", "step")
+    log(f"{APP} {VERSION} interactive menu", "step")
 
-    def with_ssh(fn, mount: bool = True) -> None:
+    def with_ssh(fn, mount: bool = True, keep_mounted: bool = False) -> None:
         ssh = Ssh(repo, args.port, connect_timeout=args.ssh_timeout)
         try:
             ssh.start()
             if mount:
                 mount_everything_needed(ssh)
-            fn(ssh)
+            try:
+                fn(ssh)
+            finally:
+                # Leave /mnt2 mounted only for as long as the action runs;
+                # xART/SEP stays loaded in this ramdisk session.
+                if mount and not keep_mounted:
+                    try:
+                        unmount_data(ssh)
+                    except Exception as exc:
+                        log(f"could not unmount /mnt2: {exc}", "warn")
         finally:
             ssh.close()
 
@@ -1705,8 +1965,11 @@ def menu(repo: Path, args) -> None:
 
     # -- MobileGestalt -----------------------------------------------------
     def gestalt_menu() -> None:
-        log("note: iOS 26.2+ hardens MobileGestalt; edits may not take effect "
-            "on this iOS 27 device", "warn")
+        log("MobileGestalt editing is HEAVILY EXPERIMENTAL:", "warn")
+        print("     * often does not stick on iOS 26.2+/27.x (working editors use")
+        print("       runtime sandbox escapes, which pwnrd does not implement)")
+        print("     * can break boot or the UI")
+        print("     * the original is backed up to .pwnrd.bak before the first write")
 
         def enable_di() -> None:
             for i, (res, name) in enumerate(DI_RESOLUTIONS, 1):
@@ -1846,7 +2109,11 @@ def menu(repo: Path, args) -> None:
     # -- Advanced: automatic mount + SSH shell ------------------------------
     def advanced_menu() -> None:
         def mount_only() -> None:
-            with_ssh(lambda ssh: log("all needed partitions are mounted", "ok"))
+            with_ssh(lambda ssh: log("all needed partitions are mounted", "ok"),
+                     keep_mounted=True)
+
+        def unmount_only() -> None:
+            with_ssh(unmount_data, mount=False)
 
         def shell_mounted() -> None:
             with_ssh(lambda ssh: ssh.shell())
@@ -1859,6 +2126,7 @@ def menu(repo: Path, args) -> None:
 
         _submenu("Advanced ramdisk", [
             ("mount the partitions automatically", mount_only),
+            ("unmount /mnt2 (keep SEP loaded)", unmount_only),
             ("show the APFS volumes/roles", lambda: with_ssh(print_roles, mount=False)),
             ("mount + open the SSH shell (root@localhost -p 2222 / alpine)",
              shell_mounted),
@@ -1875,19 +2143,34 @@ def menu(repo: Path, args) -> None:
         ])
 
     # -- main menu ---------------------------------------------------------
-    actions = {
-        "1": (lambda: deploy(repo, args), True),
-        "2": (featureflags_menu, False),
-        "3": (gestalt_menu, False),
-        "4": (advanced_menu, False),
-        "5": (lambda: boot(repo, args.boot_timeout, True,
-                           args.wait_timeout, args.force,
-                           args.ios_version, args.ios_build), True),
-        "6": (lambda: reboot_to_ios(repo, args), True),
-        "7": (lambda: doctor(repo), True),
-        "8": (manual, True),
-        "9": (dfu_menu, False),
-    }
+    def dangerous_menu() -> None:
+        def syscfg_action() -> None:
+            require_agreement()
+            default = str(DESKTOP_DEFAULT / "syscfg.bin")
+            entered = _prompt(f"SysCfg dump path [{default}]: ")
+            syscfg_editor(Path(entered or default))
+
+        _submenu("Dangerous / Experimental / Advanced", [
+            ("MobileGestalt editing (experimental)", gestalt_menu),
+            ("Advanced ramdisk (mount / SSH / roles)", advanced_menu),
+            ("Boot Purple Mode", lambda: boot_purple(repo, args)),
+            ("Edit SysCFG (CAN BRICK THE PHONE)", syscfg_action),
+            ("Manual instructions", manual),
+            ("Doctor (environment check)", lambda: doctor(repo)),
+        ])
+
+    main_items = [
+        ("Deploy everything (boot ramdisk, apply flags, reboot)",
+         lambda: deploy(repo, args), True),
+        ("FeatureFlags (apply / revert / show)", featureflags_menu, False),
+        ("Dangerous / Experimental / Advanced", dangerous_menu, False),
+        ("Boot the ramdisk (needs pwned DFU)",
+         lambda: boot(repo, args.boot_timeout, True,
+                      args.wait_timeout, args.force,
+                      args.ios_version, args.ios_build), True),
+        ("Reboot to iOS", lambda: reboot_to_ios(repo, args), True),
+        ("DFU / Recovery help", dfu_menu, False),
+    ]
 
     first = True
     while True:
@@ -1895,25 +2178,27 @@ def menu(repo: Path, args) -> None:
             _clear_screen()
         first = False
         print()
-        print(_c("35", f"{APP} {VERSION} ({CODENAME})"))
-        print("  1) Deploy everything (boot ramdisk, apply the iOS 18 UI, reboot)")
-        print("  2) FeatureFlags (apply / revert / show)")
-        print("  3) MobileGestalt (Dynamic Island, Apple Intelligence, spoof model, custom keys)")
-        print("  4) Advanced: mount partitions + SSH shell (root / alpine)")
-        print("  5) Boot the ramdisk (needs pwned DFU)")
-        print("  6) Reboot to iOS")
-        print("  7) Doctor")
-        print("  8) Manual")
-        print("  9) DFU instructions / enter Recovery")
-        print("  0) Quit")
-        choice = _prompt("pwnrd> ")
+        print(_c("35", f"{APP} {VERSION}"))
+        state = device_state(repo)
+        line = f"  {PRODUCT} / {MODEL}"
+        detail = " ".join(f"{k}={state[k]}" for k in ("MODE", "PWND")
+                          if state.get(k))
+        print(line + (f"  ·  {detail}" if detail else
+                      "  ·  no device in DFU/Recovery"))
+        print()
+        print(_c("35", "> Main Menu"))
+        print()
+        for i, (label, _action, _do_pause) in enumerate(main_items, 1):
+            print(f"  {i:2d}) {label}")
+        print("   0) Exit")
+        print()
+        choice = _prompt("Select an option: ")
         if choice in ("", "0", "q", "quit", "exit"):
             return
-        entry = actions.get(choice)
-        if not entry:
+        if not (choice.isdigit() and 1 <= int(choice) <= len(main_items)):
             log("invalid option", "warn")
             continue
-        action, pause_after = entry
+        action, pause_after = main_items[int(choice) - 1][1:]
         try:
             action()
         except ToolError as exc:
@@ -1929,7 +2214,7 @@ def menu(repo: Path, args) -> None:
 # ---------------------------------------------------------------------------
 
 def doctor(repo: Path) -> None:
-    print(f"{APP} {VERSION} ({CODENAME})")
+    print(f"{APP} {VERSION}")
     print(f"  host   : {'macOS' if sys.platform == 'darwin' else sys.platform} / python {sys.version.split()[0]}")
     print(f"  project: {PROJECT}")
     print()
@@ -2011,7 +2296,7 @@ def doctor(repo: Path) -> None:
 # ---------------------------------------------------------------------------
 
 MANUAL = f"""
-{APP} {VERSION} ({CODENAME}) — HOW IT WORKS / STEP-BY-STEP
+{APP} {VERSION} — HOW IT WORKS / STEP-BY-STEP
 {'=' * 72}
 
 HOW TO USE
@@ -2056,31 +2341,50 @@ MENU (INTERACTIVE)
          - apply a custom Global.plist
          - revert to the previous Global.plist
          - show what is installed
-    3) MobileGestalt
-         - Dynamic Island: enable / disable
-         - Apple Intelligence: enable / disable
-         - spoof the device model (ProductType)
-         - set a custom CacheExtra key
-         - show current values
-         - dump MobileGestalt.plist to the Desktop
-         - apply a MobileGestalt.plist from the Mac
-         - restore the MobileGestalt backup
-    4) Advanced ramdisk
-         - mount the partitions automatically
-         - show the APFS volumes/roles
-         - mount + open an SSH shell (root@localhost -p 2222 / alpine)
-         - open the SSH shell without mounting
-         - reboot to iOS
-    5) Boot the ramdisk     6) Reboot to iOS
-    7) Doctor               8) Manual
-    9) DFU instructions / enter Recovery
+    3) Dangerous / Experimental / Advanced
+         - MobileGestalt editing (experimental)
+         - Advanced ramdisk (mount / SSH / roles)
+         - Boot Purple Mode
+         - Edit SysCFG (asks you to type I AGREE; CAN BRICK THE PHONE)
+         - Manual instructions
+         - Doctor (environment check)
+    4) Boot the ramdisk     5) Reboot to iOS
+    6) DFU / Recovery help
 
   Everything that touches the device mounts the partitions by itself, so
   you never have to run the mount steps by hand. MobileGestalt edits are
   written to:
        {GESTALT_PATH}
-  (backup: .pwnrd.bak). Note: iOS 26.2+ hardens MobileGestalt, so some
-  edits may not take effect on this iOS 27 device.
+  (backup: .pwnrd.bak).
+
+  WARNING: MobileGestalt editing is HEAVILY EXPERIMENTAL. Direct edits of
+  the cache often do not stick on iOS 26.2+ (including 27.x). Working
+  editors on those versions rely on runtime sandbox escapes (bad_query /
+  worse_query) while iOS is running; pwnrd edits the file offline from the
+  ramdisk and does not implement those bypasses. It can also break boot/UI.
+  Keep the backup and be ready to restore it.
+
+PURPLE MODE / SYSCFG (dangerous)
+  Boot Purple Mode boots a diagnostics bootchain that YOU stage at:
+
+       bootchain/n104ap-purple-<build>-ramdisk/
+         iBoot.patched.bin  kernelcache.img4  ramdisk.img4
+         devicetree.img4    trustcache.img4   (plus any firmwares)
+
+  pwnrd does not ship a purple ramdisk; if you use a DCSD/diagnostic
+  cable setup instead, pwnrd cannot replace that hardware.
+
+  Edit SysCFG edits a SysCfg DUMP on the Mac, not the phone, and asks you
+  to type I AGREE first:
+       show [OFFSET [LENGTH]]   hex + ASCII
+       fields                   printable strings with offsets
+       get OFFSET LENGTH        bytes at an offset
+       set OFFSET HEXBYTES      overwrite bytes
+       str OFFSET TEXT          overwrite with ASCII
+       find TEXT  |  diff  |  save  |  quit
+  A backup is made before editing. Writing the dump back to the phone
+  needs Purple Mode and your purple SysCfg tool. A wrong byte can brick
+  the phone and a normal restore may not recover it.
 
 REQUIREMENTS
   - macOS (Apple Silicon or Intel)
@@ -2310,15 +2614,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog=APP,
-        description=f"{APP} {VERSION} ({CODENAME}) — iPhone 11 ramdisk + "
-                    "FeatureFlags installer. PRE-ALPHA. READ THE WARNINGS.",
+        description=f"{APP} {VERSION} — iPhone 11 ramdisk + "
+                    "FeatureFlags installer. READ THE WARNINGS.",
         epilog="Run: pwnrd   (interactive menu: deploy, FeatureFlags, "
                "MobileGestalt, SSH shell). Or: pwnrd run   (one command; the "
                "only manual step is pwned DFU). Other commands: doctor, manual, "
-               "prepare, boot, mount, roles, install-flags, reboot.",
+               "prepare, boot, mount, roles, unmount, install-flags, reboot.",
     )
     p.add_argument("--version", action="version",
-                   version=f"{APP} {VERSION} ({CODENAME})")
+                   version=f"{APP} {VERSION}")
     sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
 
     sp = sub.add_parser("doctor", parents=[common],
@@ -2349,6 +2653,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ssh-timeout", type=int, default=60)
     sp.set_defaults(func=lambda a: _cmd_roles(find_repo(a.repo), a))
 
+    sp = sub.add_parser("unmount", parents=[common],
+                        help="unmount /mnt2 (xART and the loaded SEP stay)")
+    sp.add_argument("--ssh-timeout", type=int, default=60)
+    sp.set_defaults(func=lambda a: _cmd_unmount(find_repo(a.repo), a))
+
     sp = sub.add_parser("dfu", parents=[common],
                         help="DFU instructions, with timed countdowns in a terminal")
     sp.add_argument("--no-timer", action="store_true",
@@ -2360,6 +2669,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--timeout", type=int, default=60,
                     help="seconds to wait for Recovery mode (default 60)")
     sp.set_defaults(func=lambda a: enter_recovery(find_repo(a.repo), a))
+
+    sp = sub.add_parser("purple", parents=[common],
+                        help="boot a staged Purple Mode bootchain")
+    sp.add_argument("--boot-timeout", type=int, default=600)
+    sp.set_defaults(func=lambda a: boot_purple(find_repo(a.repo), a))
+
+    sp = sub.add_parser("syscfg", parents=[common],
+                        help="edit a SysCfg dump (requires typing I AGREE)")
+    sp.add_argument("file", nargs="?",
+                    default=str(DESKTOP_DEFAULT / "syscfg.bin"),
+                    help="SysCfg dump to edit (default ~/Desktop/syscfg.bin)")
+    sp.set_defaults(func=lambda a: edit_syscfg(a))
 
     sp = sub.add_parser("install-flags", aliases=["flags"], parents=[common],
                         help="create /mnt2/preferences/FeatureFlags and write Global.plist")
@@ -2423,6 +2744,15 @@ def _cmd_roles(repo: Path, args) -> None:
     try:
         ssh.start()
         print_roles(ssh)
+    finally:
+        ssh.close()
+
+
+def _cmd_unmount(repo: Path, args) -> None:
+    ssh = Ssh(repo, args.port, connect_timeout=args.ssh_timeout)
+    try:
+        ssh.start()
+        unmount_data(ssh)
     finally:
         ssh.close()
 
