@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .DS_Store
 .device_ios.json
+.mobilegestalt.part
+.mobilegestalt.part.size
+.mobilegestalt.tmp

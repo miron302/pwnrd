@@ -94,7 +94,7 @@ Nothing else is manual except the typed `I UNDERSTAND` warning.
 | USB-A → Lightning cable | USB-C adapters are flaky with pwned DFU. |
 | ICH checkout | `~/ICH_A12_plus_Ramdisk` (or pass `--repo`). |
 | Python deps | Installed once by `./setup.sh` in the ICH checkout. |
-| libimobiledevice (optional) | `ideviceinfo` lets pwnrd detect the iOS version while the phone is booted in iOS. Without it, pwnrd uses the remembered version or `--ios-version`. |
+| libimobiledevice (optional) | `ideviceinfo` lets pwnrd detect the iOS version while the phone is booted in iOS; `ideviceenterrecovery` powers `pwnrd recovery`. Without them, pwnrd uses the remembered version or `--ios-version`. |
 
 The tool looks for the checkout at `~/ICH_A12_plus_Ramdisk`,
 `~/Projects/ICH_A12_plus_Ramdisk`, `$PWNRD_REPO`, `$ICH_REPO`, or `--repo`.
@@ -160,8 +160,10 @@ device IM4M.
 So the full procedure is:
 
 1. Connect the RP2350 + iPhone 11.
-2. Enter DFU (Power + Volume Down, ~10 s) and run your usbliter8 pwn until
-   `PWND: usbliter8`.
+2. Enter DFU (Volume Up tap → Volume Down tap → hold Side until the screen
+   goes black → keep holding Side and hold Volume Down 5 s → release Side,
+   keep holding Volume Down ~10 s; full text: `./pwnrd dfu`), then run your
+   usbliter8 pwn until `PWND: usbliter8`.
 3. Run `./pwnrd run` and type `I UNDERSTAND` (or run `./pwnrd` and pick
    option 1).
 
@@ -193,6 +195,7 @@ steps:
   6) Reboot to iOS
   7) Doctor
   8) Manual
+  9) DFU instructions / enter Recovery
   0) Quit
 ```
 
@@ -220,6 +223,8 @@ Commands:
 | `pwnrd boot` | Detect the installed iOS, prepare if needed, then boot the ramdisk. |
 | `pwnrd mount` | Wait for SSH, unlock the SEP, mount `/mnt2`. |
 | `pwnrd roles` | List the APFS volumes/roles visible from the ramdisk (no mounting). |
+| `pwnrd dfu` | DFU instructions; in a terminal it runs a timed helper (4s ready → 4s hold Volume Down + Side → 10s hold Volume Down). `--no-timer` prints text only. |
+| `pwnrd recovery` | Put the iPhone into Recovery mode automatically (it must be running iOS). |
 | `pwnrd install-flags [--global-plist P]` | Write FeatureFlags (auto-mounts if needed). |
 | `pwnrd reboot` | Reboot the phone out of the ramdisk. |
 | `pwnrd manual` | Print the full step-by-step manual. |
@@ -255,9 +260,17 @@ is at `~/ICH_A12_plus_Ramdisk`.
 ### Step 1 — Enter pwned DFU (the only manual step)
 
 1. Connect the RP2350 board and the iPhone.
-2. Put the iPhone 11 into DFU (Power + Volume Down, ~10 s).
+2. Enter DFU on the iPhone 11: tap Volume Up, tap Volume Down, hold Side
+   until the screen goes black, keep holding Side and press Volume Down for
+   5 s, release Side and keep holding Volume Down ~10 s. (`./pwnrd dfu`
+   prints the same instructions and, in a terminal, runs a timed helper:
+   4s ready → 4s hold Volume Down + Side → 10s hold Volume Down.)
 3. Run your usbliter8 pwn flow.
 4. Run `./pwnrd` (it waits for the device and does the rest).
+
+If you need Recovery mode instead: with the phone booted in iOS and
+connected, `./pwnrd recovery` enters it automatically. From Recovery, use
+the button combo above to reach DFU.
 
 Optional sanity check (the tool does this for you):
 
@@ -464,6 +477,7 @@ sync; /sbin/reboot
 | `build.sh` says "device must be pwned with usbliter8" | Re-run the usbliter8 pwn flow; `MODE` must be `DFU` and `PWND` must be `usbliter8`. |
 | `mount_apfs` fails on Data | Run the `apfs.util -p` role scan and use the device whose role is exactly `Data`. |
 | `umount /mnt7` says "Resource busy" | Expected. The SEP gigalocker pins xART. |
+| `seputil: Gigalocker initialization failed` | Stale/partial ramdisk session (often when a previous run left xART mounted). pwnrd retries once; if it still fails, reboot the phone (boot iOS once if possible), re-enter pwned DFU and retry. Nothing on Data is changed. |
 | Phone stuck in the ramdisk | Hold Power + Volume Up to force restart, then restore with Finder if needed. |
 | UI is broken | Expected. Restore `Global.plist.bak` or delete `Global.plist` and reboot. |
 | Wrong iOS version detected | Pass `--ios-version X.Y.Z`, or delete `.device_ios.json`. The version read from the mounted System volume is authoritative and overwrites the cache. |

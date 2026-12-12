@@ -276,6 +276,14 @@ def find_repo(explicit: str | None) -> Path:
     raise AssertionError  # unreachable
 
 
+def find_repo_optional(explicit: str | None) -> Path | None:
+    """Like find_repo, but returns None instead of exiting (for pwnrd dfu)."""
+    try:
+        return find_repo(explicit)
+    except SystemExit:
+        return None
+
+
 def tool_path(repo: Path, name: str) -> Path:
     path = repo / "tools" / "darwin" / name
     if not path.exists():
@@ -327,17 +335,161 @@ def ramdisk_ready_hint(repo: Path) -> str | None:
     return None
 
 
+def device_status_text(repo: Path) -> str:
+    """Where did the phone end up? Used when a connection dies."""
+    state = device_state(repo)
+    mode = (state.get("MODE") or "").upper()
+    if mode:
+        return f"the phone is now in {mode} mode"
+    info = usb_ios_info()
+    if info:
+        return f"the phone rebooted to iOS {info[0]}"
+    return "the phone is no longer visible on USB"
+
+
+DFU_INSTRUCTIONS = """
+HOW TO ENTER DFU MODE ON AN IPHONE 11 (Face ID)
+  1. Connect the iPhone to the Mac with a USB-A -> Lightning cable
+     (USB-C adapters are flaky). Keep the RP2350 board connected too.
+  2. Press and quickly release Volume Up.
+  3. Press and quickly release Volume Down.
+  4. Press and hold the Side (Power) button until the screen goes black
+     (about 10 seconds), then keep holding it.
+  5. While still holding Side, also press and hold Volume Down for 5 seconds.
+  6. Release Side, but keep holding Volume Down for up to 10 seconds.
+  7. The screen stays black and the Mac sees the phone in DFU.
+
+CHECK
+     cd ~/ICH_A12_plus_Ramdisk
+     ./tools/darwin/irecovery -q
+   You want: MODE: DFU
+   After the usbliter8 pwn you also want: PWND: usbliter8
+   If the Apple logo appeared, you missed the timing: let it boot and retry.
+
+TIMED HELPER
+     pwnrd dfu
+   In a terminal this counts down for you:
+     4s get ready -> 4s hold Volume Down + Side -> 10s hold Volume Down
+   (works best from Recovery mode or with the screen already black).
+   Use --no-timer to only print this text.
+
+THEN
+   Run your usbliter8 pwn flow until it reports PWND: usbliter8, then:
+     pwnrd            # menu
+     pwnrd run        # one-command deploy
+"""
+
+
 WAIT_HELP = """
 [!] THE ONLY MANUAL STEP: get the phone into pwned DFU.
 
     1) Connect the RP2350 board and the iPhone 11 (USB-A -> Lightning).
-    2) Hold Power + Volume Down for ~10 seconds to enter DFU.
+    2) Enter DFU:
+         Volume Up (tap) -> Volume Down (tap) -> hold Side until the screen
+         goes black -> keep holding Side, hold Volume Down 5s ->
+         release Side, keep holding Volume Down ~10s.
+       Full instructions: pwnrd dfu
     3) Run your usbliter8 pwn flow until it reports PWND: usbliter8.
 
     Leave the phone connected. pwnrd waits for the device, then does
-    everything else by itself: build/download the 26.6.2 ramdisk, boot it,
-    unlock + mount Data, write FeatureFlags/Global.plist, and reboot to iOS.
+    everything else by itself: build/download the ramdisk, boot it,
+    unlock + mount Data, write the flags, and reboot to iOS.
 """
+
+
+def _check_dfu(repo: Path) -> bool:
+    state = device_state(repo)
+    if (state.get("MODE") or "").upper() != "DFU":
+        return False
+    pwnd = state.get("PWND") or "none"
+    if sys.stdout.isatty():
+        sys.stdout.write("\r" + " " * 48 + "\r")
+        sys.stdout.flush()
+    log(f"DFU detected (PWND: {pwnd})", "ok")
+    if pwnd != "usbliter8":
+        log("now run your usbliter8 pwn flow", "info")
+    return True
+
+
+def _countdown(seconds: int, label: str, repo: Path | None = None,
+               poll_from: int | None = None) -> bool:
+    """Count down in place on one line (TTY).
+
+    With repo/poll_from, starts checking for a DFU device once `poll_from`
+    seconds are left. Returns True if DFU was detected.
+    """
+    print(label, flush=True)
+    for remaining in range(seconds, 0, -1):
+        sys.stdout.write(f"\r    {remaining}s ... ")
+        sys.stdout.flush()
+        if poll_from is not None and remaining <= poll_from and repo:
+            if _check_dfu(repo):
+                return True
+        time.sleep(1)
+    sys.stdout.write("\r" + " " * 48 + "\r")
+    sys.stdout.flush()
+    return False
+
+
+def dfu_helper(timer: bool = True, repo: Path | None = None) -> None:
+    """Print DFU instructions, optionally walking through them with timers."""
+    print(DFU_INSTRUCTIONS)
+    if not (timer and sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+
+    print(_c("33", "Timed DFU helper — follow the countdowns:"), flush=True)
+    _countdown(4, "Get ready: iPhone connected, fingers on Volume Down and Side ...")
+    _countdown(4, "NOW: hold Volume Down + Side (Power) ...")
+    detected = _countdown(
+        10, "Release Side. KEEP HOLDING Volume Down ...",
+        repo=repo, poll_from=5)
+    print()
+    if not detected and repo:
+        detected = _check_dfu(repo)
+    if detected:
+        log("done: the phone is in DFU", "ok")
+    else:
+        log("done: the screen should still be black", "ok")
+        log("check with: cd ~/ICH_A12_plus_Ramdisk && ./tools/darwin/irecovery -q"
+            "    (MODE: DFU)", "info")
+        log("if the Apple logo appeared, run the helper again", "warn")
+
+
+def enter_recovery(repo: Path, args) -> None:
+    """Put the connected iPhone into Recovery mode (it must be running iOS)."""
+    state = device_state(repo)
+    mode = (state.get("MODE") or "").upper()
+    if mode == "RECOVERY":
+        log("the phone is already in Recovery mode", "ok")
+        return
+    if mode == "DFU":
+        die("the phone is in DFU; Recovery cannot be entered from DFU by software.\n"
+            "    Unplug/replug and let it boot iOS, then retry, or use the\n"
+            "    button combo (pwnrd dfu) to go back to Recovery/DFU.")
+
+    udid = usb_target_udid()
+    if not udid:
+        die("no iPhone12,1 found running iOS over USB.\n"
+            "    Connect and unlock the phone, then retry.\n"
+            "    (Or use the button combo: pwnrd dfu)")
+    exe = shutil.which("ideviceenterrecovery")
+    if not exe:
+        die("ideviceenterrecovery is not installed (libimobiledevice).\n"
+            "    Install it (brew install libimobiledevice) or use the button\n"
+            "    combo: pwnrd dfu")
+
+    log("asking the phone to enter Recovery mode", "step")
+    run_stream([exe, udid])
+    timeout = int(getattr(args, "timeout", 60))
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if (device_state(repo).get("MODE") or "").upper() == "RECOVERY":
+            log("the phone is now in Recovery mode", "ok")
+            log("to continue to DFU, use the button combo (pwnrd dfu)", "info")
+            return
+        time.sleep(2)
+    log(f"the phone did not appear in Recovery within {timeout}s; check its screen",
+        "warn")
 
 
 def wait_for_pwned_dfu(repo: Path, timeout: int = 600, force: bool = False,
@@ -366,8 +518,8 @@ def wait_for_pwned_dfu(repo: Path, timeout: int = 600, force: bool = False,
         elif mode == "DFU":
             hint = "DFU detected but not pwned — finish the usbliter8 pwn"
         elif mode == "RECOVERY":
-            hint = ("device is in Recovery — hold Power + Volume Down to enter "
-                    "DFU, then run usbliter8")
+            hint = ("device is in Recovery — enter DFU with the button combo "
+                    "(pwnrd dfu), then run usbliter8")
         else:
             hint = f"device state MODE={mode or '?'} PWND={pwnd or 'none'} — waiting"
         if hint != last_hint:
@@ -449,6 +601,33 @@ def _ideviceinfo(exe: str, udid: str | None, key: str) -> str:
     return p.stdout.decode(errors="replace").strip()
 
 
+def _usb_candidates() -> list:
+    """UDIDs of iDevices on USB; [None] lets libimobiledevice pick a default."""
+    id_exe = shutil.which("idevice_id")
+    if id_exe:
+        try:
+            out = subprocess.run([id_exe, "-l"], timeout=10,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL
+                                 ).stdout.decode().split()
+            if out:
+                return out
+        except Exception:
+            pass
+    return [None]
+
+
+def usb_target_udid() -> str | None:
+    """UDID of the connected iPhone 11, if it can be determined."""
+    exe = shutil.which("ideviceinfo")
+    if not exe:
+        return None
+    for udid in _usb_candidates():
+        if udid and _ideviceinfo(exe, udid, "ProductType") == PRODUCT:
+            return udid
+    return None
+
+
 def usb_ios_info() -> tuple | None:
     """ProductVersion/BuildVersion over usbmuxd (only while iOS is booted)."""
     exe = shutil.which("ideviceinfo")
@@ -456,18 +635,7 @@ def usb_ios_info() -> tuple | None:
         return None
 
     # Several iDevices can be plugged in; only trust the iPhone 11.
-    udids: list = []
-    id_exe = shutil.which("idevice_id")
-    if id_exe:
-        try:
-            udids = subprocess.run([id_exe, "-l"], timeout=10,
-                                   stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL
-                                   ).stdout.decode().split()
-        except Exception:
-            udids = []
-
-    for udid in (udids or [None]):
+    for udid in _usb_candidates():
         if _ideviceinfo(exe, udid, "ProductType") != PRODUCT:
             continue
         version = _ideviceinfo(exe, udid, "ProductVersion")
@@ -805,6 +973,22 @@ class Ssh:
                             f"{remote_cmd.splitlines()[0]}\n    {err}")
         return p.stdout
 
+    def run_bytes_partial(self, remote_cmd: str,
+                          timeout: int = 90) -> tuple:
+        """Like run_bytes(), but keeps whatever stdout arrived before a drop.
+
+        Returns (data, completed). Used to make long reads resumable on the
+        unstable 26.x ramdisk.
+        """
+        try:
+            p = subprocess.run(self._base() + [remote_cmd],
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            data = exc.stdout or b""
+            return data, False
+        return p.stdout, p.returncode == 0
+
     def shell(self) -> int:
         """Open an interactive shell (password is supplied by sshpass)."""
         cmd = self._base()
@@ -966,6 +1150,11 @@ def mount_everything_needed(ssh: Ssh) -> None:
     # gigalocker pins it.
     script = f"""
 set -e
+cleanup() {{
+    /sbin/umount /mnt1 2>/dev/null || true
+    /sbin/umount /mnt6 2>/dev/null || true
+}}
+trap cleanup EXIT
 mkdir -p /mnt1 /mnt2 /mnt6 /mnt7
 
 /sbin/mount | grep -q ' on /mnt1 ' || /sbin/mount_apfs {q['System']} /mnt1
@@ -980,7 +1169,19 @@ if [ -f "$SV" ]; then
 fi
 
 echo "PWNRD: gigalocker-init"
-/usr/libexec/seputil --gigalocker-init
+if /sbin/mount | grep -q ' on /mnt7 '; then
+    echo "PWNRD: note: xART was already mounted (previous partial session?)"
+fi
+if ! /usr/libexec/seputil --gigalocker-init; then
+    echo "PWNRD: retrying gigalocker-init once" >&2
+    sleep 2
+    if ! /usr/libexec/seputil --gigalocker-init; then
+        echo "PWNRD: gigalocker-init failed twice." >&2
+        echo "PWNRD: reboot the phone (boot iOS once if possible), re-enter pwned" >&2
+        echo "PWNRD: DFU, and run pwnrd again. Nothing was changed on Data." >&2
+        exit 15
+    fi
+fi
 
 ACTIVE=$(cat /mnt6/active 2>/dev/null || true)
 SEP="/mnt6/$ACTIVE/usr/standalone/firmware/sep-firmware.img4"
@@ -1269,33 +1470,92 @@ def reboot_to_ios(repo: Path, args) -> None:
 # MobileGestalt
 # ---------------------------------------------------------------------------
 
-def read_remote_file(ssh: Ssh, path: str, attempts: int = 3) -> bytes:
-    """Read a file over SSH, retrying if the ramdisk hiccups.
+# Partial MobileGestalt reads survive a ramdisk reset and are resumed on the
+# next run (the 26.6.2 ramdisk can die at any moment once /mnt2 is mounted).
+GESTALT_PART = PROJECT / ".mobilegestalt.part"
 
-    The 26.6.2 ramdisk on a 27.x Data volume can reset at any moment once
-    /mnt2 is mounted, so a dropped SSH connection is not necessarily fatal.
+
+def dump_remote_file(ssh: Ssh, path: str, dest: Path,
+                     part: Path = GESTALT_PART) -> Path:
+    """Copy a remote file in a resumable way.
+
+    Streams the file with tail(1) and appends whatever arrives to `part`.
+    If the ramdisk resets mid-read, the bytes received so far are kept and
+    the next run continues at that offset instead of starting over.
     """
-    last: ToolError | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            return ssh.run_bytes(f"cat {shlex.quote(path)}", timeout=120)
-        except ToolError as exc:
-            last = exc
-            log(f"read failed (attempt {attempt}/{attempts}): {exc}", "warn")
-            if not ssh.probe():
-                raise ToolError(
-                    "the phone stopped answering SSH while /mnt2 was mounted.\n"
-                    "    This is the known instability of the 26.6.2 ramdisk "
-                    "on a 27.x Data volume.\n"
-                    "    Nothing was written. Re-enter pwned DFU and run pwnrd again."
-                ) from exc
-            time.sleep(2)
-    raise last or ToolError(f"could not read {path}")
+    dest = dest.expanduser()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part.parent.mkdir(parents=True, exist_ok=True)
+
+    _, size_out = ssh.run(f"wc -c < {shlex.quote(path)}", check=False, quiet=True)
+    size = int(size_out.strip()) if size_out.strip().isdigit() else None
+
+    meta = part.with_name(part.name + ".size")
+    offset = part.stat().st_size if part.is_file() else 0
+    if size is not None:
+        remembered = meta.read_text().strip() if meta.is_file() else ""
+        if offset and remembered and remembered != str(size):
+            log("the remote file changed since the last attempt; starting over",
+                "warn")
+            part.unlink()
+            offset = 0
+        meta.write_text(str(size) + "\n")
+    if size is not None and offset > size:
+        part.unlink()
+        offset = 0
+    if offset:
+        log(f"resuming at {human_size(offset)}"
+            + (f" of {human_size(size)}" if size else ""), "info")
+    elif size is not None:
+        log(f"{path}: {human_size(size)} on the phone", "info")
+
+    no_progress = 0
+    while True:
+        data, completed = ssh.run_bytes_partial(
+            f"tail -c +{offset + 1} {shlex.quote(path)}", timeout=180)
+        if data:
+            with part.open("ab") as f:
+                f.write(data)
+            offset += len(data)
+            no_progress = 0
+        elif not completed:
+            no_progress += 1
+
+        if completed:
+            break
+        got = human_size(offset) + (f"/{human_size(size)}" if size else "")
+        log(f"read interrupted after {got}", "warn")
+        if not ssh.probe():
+            raise ToolError(
+                "the phone stopped answering SSH while /mnt2 was mounted.\n"
+                f"    Partial copy kept: {got} in {part}\n"
+                "    This is the known instability of the 26.6.2 ramdisk on a "
+                "27.x Data volume.\n"
+                f"    {device_status_text(ssh.repo)}\n"
+                "    Re-enter pwned DFU, run pwnrd again and repeat: the read "
+                "resumes where it stopped.")
+        if no_progress >= 3:
+            raise ToolError(f"could not read {path} (SSH is up, no data). "
+                            "Check the path.")
+        log("SSH is still up; retrying the read", "info")
+        time.sleep(1)
+
+    if size is not None and offset != size:
+        raise ToolError(f"incomplete copy: {offset} of {size} bytes "
+                        f"(kept in {part})")
+    part.replace(dest)
+    if meta.is_file():
+        meta.unlink()
+    log(f"saved {dest} ({human_size(offset)})", "ok")
+    return dest
 
 
 def gestalt_read(ssh: Ssh) -> dict:
     _ensure_mounted(ssh)
-    raw = read_remote_file(ssh, GESTALT_PATH)
+    raw_path = PROJECT / ".mobilegestalt.tmp"
+    dump_remote_file(ssh, GESTALT_PATH, raw_path)
+    raw = raw_path.read_bytes()
+    raw_path.unlink()
     try:
         plist = plistlib.loads(raw)
     except Exception as exc:
@@ -1549,11 +1809,8 @@ def menu(repo: Path, args) -> None:
 
         def dump_gestalt() -> None:
             def fn(ssh: Ssh) -> None:
-                plist = gestalt_read(ssh)
-                out = DESKTOP_DEFAULT / "MobileGestalt.plist"
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_bytes(plistlib.dumps(plist, fmt=plistlib.FMT_BINARY))
-                log(f"saved the phone's MobileGestalt.plist -> {out}", "ok")
+                dump_remote_file(ssh, GESTALT_PATH,
+                                 DESKTOP_DEFAULT / "MobileGestalt.plist")
             with_ssh(fn)
 
         def apply_gestalt_file() -> None:
@@ -1609,6 +1866,14 @@ def menu(repo: Path, args) -> None:
             ("reboot to iOS", reboot_action),
         ])
 
+    # -- DFU / Recovery help -----------------------------------------------
+    def dfu_menu() -> None:
+        _submenu("DFU / Recovery", [
+            ("DFU helper (timed instructions)", lambda: dfu_helper(repo=repo)),
+            ("enter Recovery mode automatically (phone must be in iOS)",
+             lambda: enter_recovery(repo, args)),
+        ])
+
     # -- main menu ---------------------------------------------------------
     actions = {
         "1": (lambda: deploy(repo, args), True),
@@ -1621,6 +1886,7 @@ def menu(repo: Path, args) -> None:
         "6": (lambda: reboot_to_ios(repo, args), True),
         "7": (lambda: doctor(repo), True),
         "8": (manual, True),
+        "9": (dfu_menu, False),
     }
 
     first = True
@@ -1638,6 +1904,7 @@ def menu(repo: Path, args) -> None:
         print("  6) Reboot to iOS")
         print("  7) Doctor")
         print("  8) Manual")
+        print("  9) DFU instructions / enter Recovery")
         print("  0) Quit")
         choice = _prompt("pwnrd> ")
         if choice in ("", "0", "q", "quit", "exit"):
@@ -1806,6 +2073,7 @@ MENU (INTERACTIVE)
          - reboot to iOS
     5) Boot the ramdisk     6) Reboot to iOS
     7) Doctor               8) Manual
+    9) DFU instructions / enter Recovery
 
   Everything that touches the device mounts the partitions by itself, so
   you never have to run the mount steps by hand. MobileGestalt edits are
@@ -1831,9 +2099,15 @@ RISKS
     reset while /mnt2 is mounted, so do the mount + install in one pass.
 
 STEP 1 — ENTER PWNED DFU  (THE ONLY MANUAL STEP)
-  a. Connect the RP2350 board and the iPhone.
-  b. Put the iPhone 11 into DFU (Power + Volume Down, 10s).
-  c. Run your usbliter8 pwn flow.
+  a. Connect the RP2350 board and the iPhone (USB-A -> Lightning).
+  b. Enter DFU on the iPhone 11:
+       - press and quickly release Volume Up
+       - press and quickly release Volume Down
+       - hold Side (Power) until the screen goes black, keep holding
+       - while still holding Side, hold Volume Down for 5 seconds
+       - release Side, keep holding Volume Down ~10 seconds
+     (Full text: pwnrd dfu)
+  c. Run your usbliter8 pwn flow until it reports PWND: usbliter8.
   d. Now just run:
 
        pwnrd
@@ -1850,6 +2124,11 @@ STEP 1 — ENTER PWNED DFU  (THE ONLY MANUAL STEP)
        PRODUCT: iPhone12,1
        MODEL: n104ap
        CPID: 0x8030
+
+  Recovery mode instead of DFU? With the phone booted in iOS and connected,
+  this puts it into Recovery automatically:
+       pwnrd recovery
+  From Recovery, use the button combo above to reach DFU.
 
 STEP 2 — PICK THE RAMDISK + SEP FOR THE INSTALLED iOS
   Automated:
@@ -2070,6 +2349,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ssh-timeout", type=int, default=60)
     sp.set_defaults(func=lambda a: _cmd_roles(find_repo(a.repo), a))
 
+    sp = sub.add_parser("dfu", parents=[common],
+                        help="DFU instructions, with timed countdowns in a terminal")
+    sp.add_argument("--no-timer", action="store_true",
+                    help="only print the text, do not run the countdowns")
+    sp.set_defaults(func=lambda a: _cmd_dfu(a))
+
+    sp = sub.add_parser("recovery", parents=[common],
+                        help="put the iPhone into Recovery mode automatically (from iOS)")
+    sp.add_argument("--timeout", type=int, default=60,
+                    help="seconds to wait for Recovery mode (default 60)")
+    sp.set_defaults(func=lambda a: enter_recovery(find_repo(a.repo), a))
+
     sp = sub.add_parser("install-flags", aliases=["flags"], parents=[common],
                         help="create /mnt2/preferences/FeatureFlags and write Global.plist")
     sp.add_argument("--global-plist", default=str(DEFAULT_GLOBAL_PLIST))
@@ -2134,6 +2425,10 @@ def _cmd_roles(repo: Path, args) -> None:
         print_roles(ssh)
     finally:
         ssh.close()
+
+
+def _cmd_dfu(args) -> None:
+    dfu_helper(timer=not args.no_timer, repo=find_repo_optional(args.repo))
 
 
 def _cmd_install(repo: Path, args) -> None:
