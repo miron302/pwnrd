@@ -15,7 +15,7 @@ rest: detect the installed iOS, build/download the matching ramdisk, stage the
 matching SEP, boot it, mount Data, install the flags, and reboot to iOS.
 Nothing else is manual except the typed `I UNDERSTAND` warning.
 
-> **Name:** `pwnrd` = "pwned". Version `0.1.0`.
+> **Name:** `pwnrd` = "pwned". Version `0.1.1`.
 > This is software you run on a phone you can afford to lose.
 
 ---
@@ -24,7 +24,7 @@ Nothing else is manual except the typed `I UNDERSTAND` warning.
 
 ```
 +----------------------------------------------------------------------------+
-|  pwnrd 0.1.0                                                               |
+|  pwnrd 0.1.1                                                               |
 +----------------------------------------------------------------------------+
 |                                                                            |
 |  THIS TOOL MODIFIES THE LIVE DATA VOLUME OF AN IPHONE.                     |
@@ -37,7 +37,7 @@ Nothing else is manual except the typed `I UNDERSTAND` warning.
 |    phone can reset while /mnt2 is mounted. Finish in one run.              |
 |                                                                            |
 |  REQUIREMENTS                                                              |
-|    - macOS                                                                 |
+|    - macOS or Debian-based Linux (pwnrd itself)                            |
 |    - RP2350 board with usbliter8 installed (pwned DFU)                     |
 |    - USB-A -> Lightning cable (recommended)                                |
 |    - A device you own and can restore/erase                                |
@@ -51,8 +51,12 @@ Nothing else is manual except the typed `I UNDERSTAND` warning.
 +----------------------------------------------------------------------------+
 ```
 
-* **macOS is required.** `build.sh`, `boot.sh`, `iproxy`, `irecovery`,
-  `sshpass` and the usbliter8 flow are macOS-only.
+* **macOS is the fully supported host.** `build.sh` needs macOS
+  (`hdiutil`/`diskutil`), and the vendored tools are Mach-O binaries.
+* On **Debian-based Linux** `pwnrd` itself runs (menu, SysCfg editor, version
+  detection, SSH work) if you install the system tools instead
+  (`libimobiledevice-utils`, `libusbmuxd-tools`, `libirecovery-utils`,
+  `sshpass`, `usbmuxd`), and you supply an already-built bootchain.
 * **RP2350 + [usbliter8](https://github.com/prdgmshift/usbliter8) is required.**
   The phone must be in **pwned DFU** (`MODE: DFU`, `PWND: usbliter8`) for
   building and booting. A normal DFU device is not enough.
@@ -88,12 +92,12 @@ Nothing else is manual except the typed `I UNDERSTAND` warning.
 
 | Requirement | Notes |
 |---|---|
-| macOS | Apple Silicon or Intel. Python 3.9+ for `pwnrd`. |
+| macOS or Linux | macOS (Apple Silicon/Intel) is fully supported. Debian-based Linux runs `pwnrd` itself with the system tools below. Python 3.9+. |
 | RP2350 board | With [usbliter8](https://github.com/prdgmshift/usbliter8) installed. |
 | iPhone 11 | `iPhone12,1` / `n104ap` / CPID `0x8030`. |
 | USB-A → Lightning cable | USB-C adapters are flaky with pwned DFU. |
 | ICH checkout | `~/ICH_A12_plus_Ramdisk` (or pass `--repo`). |
-| Python deps | Installed once by `./setup.sh` in the ICH checkout. |
+| Python deps | Installed once by `./setup.sh` in the ICH checkout (macOS). |
 | libimobiledevice (optional) | `ideviceinfo` lets pwnrd detect the iOS version while the phone is booted in iOS; `ideviceenterrecovery` powers `pwnrd recovery`. Without them, pwnrd uses the remembered version or `--ios-version`. |
 
 The tool looks for the checkout at `~/ICH_A12_plus_Ramdisk`,
@@ -103,6 +107,8 @@ The tool looks for the checkout at `~/ICH_A12_plus_Ramdisk`,
 
 ## Install
 
+macOS:
+
 ```sh
 cd ~/Projects/pwnrd-prealpha
 chmod +x pwnrd
@@ -110,6 +116,22 @@ chmod +x pwnrd
 # optional: run it from anywhere
 ln -sf "$PWD/pwnrd" /usr/local/bin/pwnrd
 ```
+
+Debian-based Linux:
+
+```sh
+sudo apt install libimobiledevice-utils libusbmuxd-tools libirecovery-utils \
+                 sshpass usbmuxd
+cd ~/Projects/pwnrd-prealpha
+chmod +x pwnrd
+sudo ln -sf "$PWD/pwnrd" /usr/local/bin/pwnrd
+```
+
+Package names vary slightly by Debian/Ubuntu release. `pwnrd` prefers the
+tools in the ICH checkout and falls back to `PATH`, so on Linux the system
+`irecovery`, `iproxy` and `sshpass` are used. Building the ramdisk still needs
+macOS (`build.sh` uses `hdiutil`/`diskutil`); copy a built `bootchain/<name>`
+from a Mac to use `boot`/`mount` on Linux.
 
 No third-party Python packages are used.
 
@@ -174,7 +196,7 @@ wait (default 600).
 Optional helpers:
 
 ```sh
-./pwnrd doctor     # check macOS, repo, tools, bootchain, SEP, plist, device
+./pwnrd doctor     # check platform, repo, tools, bootchain, SEP, plist, device
 ./pwnrd manual     # document what the one command does, step by step
 ./pwnrd menu       # interactive menu (see below)
 ```
