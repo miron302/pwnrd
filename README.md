@@ -15,7 +15,7 @@ rest: detect the installed iOS, build/download the matching ramdisk, stage the
 matching SEP, boot it, mount Data, install the flags, and reboot to iOS.
 Nothing else is manual except the typed `I UNDERSTAND` warning.
 
-> **Name:** `pwnrd` = "pwned". Version `0.1.1`.
+> **Name:** `pwnrd` = "pwned". Version `0.1.2`.
 > This is software you run on a phone you can afford to lose.
 
 ---
@@ -24,7 +24,7 @@ Nothing else is manual except the typed `I UNDERSTAND` warning.
 
 ```
 +----------------------------------------------------------------------------+
-|  pwnrd 0.1.1                                                               |
+|  pwnrd 0.1.2                                                               |
 +----------------------------------------------------------------------------+
 |                                                                            |
 |  THIS TOOL MODIFIES THE LIVE DATA VOLUME OF AN IPHONE.                     |
@@ -94,7 +94,7 @@ Nothing else is manual except the typed `I UNDERSTAND` warning.
 |---|---|
 | macOS or Linux | macOS (Apple Silicon/Intel) is fully supported. Debian-based Linux runs `pwnrd` itself with the system tools below. Python 3.9+. |
 | RP2350 board | With [usbliter8](https://github.com/prdgmshift/usbliter8) installed. |
-| iPhone 11 | `iPhone12,1` / `n104ap` / CPID `0x8030`. |
+| iPhone 11 or iPad 9th gen | `iPhone12,1` / `n104ap` is the reference target. iPad 9th gen (`iPad12,1` / `j181ap`, `iPad12,2` / `j182ap`) is **experimental**: same A13, but a different board, bootchain and IM4M. |
 | USB-A → Lightning cable | USB-C adapters are flaky with pwned DFU. |
 | ICH checkout | `~/ICH_A12_plus_Ramdisk` (or pass `--repo`). |
 | Python deps | Installed once by `./setup.sh` in the ICH checkout (macOS). |
@@ -102,6 +102,19 @@ Nothing else is manual except the typed `I UNDERSTAND` warning.
 
 The tool looks for the checkout at `~/ICH_A12_plus_Ramdisk`,
 `~/Projects/ICH_A12_plus_Ramdisk`, `$PWNRD_REPO`, `$ICH_REPO`, or `--repo`.
+
+### Supported devices
+
+| Device | Status |
+|---|---|
+| iPhone 11 (`iPhone12,1` / `n104ap`) | reference target |
+| iPad 9th gen (`iPad12,1` / `j181ap`, `iPad12,2` / `j182ap`) | **experimental** |
+
+Experimental means: pwnrd detects the device, uses its board for bootchain
+lookups, keeps a per-device iOS version cache, and uses per-device SEP asset
+names. But the ramdisk bootchain, IM4M ticket and SEP are per-device, and the
+bundled IM4M is personalized (board/ECID), so booting the iPad is not
+guaranteed. Build a bootchain for it with `./build.sh` on a Mac first.
 
 ---
 

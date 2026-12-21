@@ -37,24 +37,34 @@ import urllib.request
 from pathlib import Path
 
 APP = "pwnrd"
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 
 IS_MACOS = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 SUPPORTED_PLATFORM = IS_MACOS or IS_LINUX
 
-PRODUCT = "iPhone12,1"
-MODEL = "n104ap"
+DEFAULT_PRODUCT = "iPhone12,1"
+DEFAULT_MODEL = "n104ap"
 CPID = "0x8030"
+
+# iPhone 11 is the reference target; the iPad 9th gen is experimental support
+# (same A13, but a different board, bootchain and IM4M).
+SUPPORTED_TARGETS = {
+    "iPhone12,1": ("n104ap", "iPhone 11"),
+    "iPad12,1": ("j181ap", "iPad (9th gen, WiFi)"),
+    "iPad12,2": ("j182ap", "iPad (9th gen, Cellular)"),
+}
+# These are refreshed from the connected device in refresh_target().
+PRODUCT = DEFAULT_PRODUCT
+MODEL = DEFAULT_MODEL
+TARGET_NAME = SUPPORTED_TARGETS[DEFAULT_PRODUCT][1]
 
 VERSION_2662 = "26.6.2"
 BUILD_2662 = "23G90"
-CHAIN_2662 = f"{MODEL}-{VERSION_2662}-{BUILD_2662}-ramdisk"
 
 # Fallback ramdisk for anything older than 26.6.2 (the SEP always comes from
-# the iPhone's actual installed iOS version).
+# the device's actual installed iOS version).
 VERSION_260 = "26.0"
-CHAIN_260_PREFIX = f"{MODEL}-{VERSION_260}-"
 
 RAMDISK_FLOOR = VERSION_2662
 
@@ -63,7 +73,10 @@ PROJECT = Path(__file__).resolve().parent
 DEFAULT_GLOBAL_PLIST = PROJECT / "Global.plist"
 SEP_ASSET_DIR = PROJECT / "assets"
 IOS_CACHE = PROJECT / ".device_ios.json"
-IPSWME_API = f"https://api.ipsw.me/v4/device/{PRODUCT}?type=ipsw"
+
+
+def ipswme_api(product: str | None = None) -> str:
+    return f"https://api.ipsw.me/v4/device/{product or PRODUCT}?type=ipsw"
 
 SSH_PASSWORD = "alpine"
 DESKTOP_DEFAULT = Path.home() / "Desktop"
@@ -151,7 +164,7 @@ def human_size(n: int) -> str:
 
 WARNING = r"""
 +----------------------------------------------------------------------------+
-|  pwnrd 0.1.1                                                               |
+|  pwnrd 0.1.2                                                               |
 +----------------------------------------------------------------------------+
 |                                                                            |
 |  THIS TOOL MODIFIES THE LIVE DATA VOLUME OF AN IPHONE.                     |
@@ -316,12 +329,22 @@ def device_state(repo: Path, timeout: float = 10) -> dict:
 
 
 def _validate_target(state: dict, force: bool = False) -> dict:
-    if state.get("MODEL") != MODEL or state.get("PRODUCT") != PRODUCT:
-        msg = (f"unexpected target MODEL={state.get('MODEL')} "
-               f"PRODUCT={state.get('PRODUCT')} (expected {MODEL} / {PRODUCT})")
+    product = state.get("PRODUCT")
+    model = state.get("MODEL")
+    expected = SUPPORTED_TARGETS.get(product or "")
+    if expected is None:
+        msg = (f"unexpected target MODEL={model} PRODUCT={product} "
+               f"(supported: {', '.join(SUPPORTED_TARGETS)})")
         if not force:
             die(msg + "\n    Pass --force if you really mean to run on this device.")
         log(msg, "warn")
+    else:
+        if product != DEFAULT_PRODUCT:
+            log(f"experimental target: {expected[1]} "
+                f"({product} / {model})", "warn")
+        if model and model != expected[0]:
+            log(f"note: {product} reports board {model}, "
+                f"expected {expected[0]}", "warn")
     return state
 
 
@@ -339,6 +362,10 @@ def ramdisk_ready_hint(repo: Path) -> str | None:
                 + ", not the SSH ramdisk.\n"
                 "    Boot the ramdisk first: pwnrd run, or menu -> 5) Boot the ramdisk")
     if not state:
+        # The SSH ramdisk has no lockdownd, so ideviceinfo fails; a device in
+        # usbmuxd is enough to know the ramdisk is up.
+        if _usb_candidates() != [None]:
+            return None
         return ("no USB device found.\n"
                 "    Connect the iPhone (and the RP2350 for pwned DFU), then retry")
     return None
@@ -354,6 +381,10 @@ def device_status_text(repo: Path) -> str:
     if info:
         return f"the phone rebooted to iOS {info[0]}"
     return "the phone is no longer visible on USB"
+
+
+def has_home_button() -> bool:
+    return PRODUCT.startswith("iPad")
 
 
 DFU_INSTRUCTIONS = """
@@ -388,19 +419,58 @@ THEN
      pwnrd run        # one-command deploy
 """
 
+DFU_INSTRUCTIONS_IPAD = """
+HOW TO ENTER DFU MODE ON AN IPAD 9TH GEN (Home button)
+  1. Connect the iPad to the Mac with a USB-A -> Lightning cable
+     (USB-C adapters are flaky). Keep the RP2350 board connected too.
+  2. Press and hold the TOP (Power) button and the HOME button together.
+  3. Keep holding both until the screen goes black (about 8 seconds).
+  4. Release TOP, but keep holding HOME for up to 10 seconds.
+  5. The screen stays black and the Mac sees the iPad in DFU.
 
-WAIT_HELP = """
-[!] THE ONLY MANUAL STEP: get the phone into pwned DFU.
+CHECK
+     cd ~/ICH_A12_plus_Ramdisk
+     ./tools/darwin/irecovery -q
+   You want: MODE: DFU
+   After the usbliter8 pwn you also want: PWND: usbliter8
+   If the Apple logo appeared, you missed the timing: let it boot and retry.
 
-    1) Connect the RP2350 board and the iPhone 11 (USB-A -> Lightning).
+TIMED HELPER
+     pwnrd dfu
+   In a terminal this counts down for you:
+     5s get ready -> 5s hold HOME + TOP (Power) -> 10s hold HOME
+   It starts looking for the device when 5 seconds are left in the last step.
+   Use --no-timer to only print this text.
+
+THEN
+   Run your usbliter8 pwn flow until it reports PWND: usbliter8, then:
+     pwnrd            # menu
+     pwnrd run        # one-command deploy
+"""
+
+
+def dfu_instructions_text() -> str:
+    return DFU_INSTRUCTIONS_IPAD if has_home_button() else DFU_INSTRUCTIONS
+
+
+def wait_help() -> str:
+    if has_home_button():
+        combo = ("Hold TOP (Power) + HOME until the screen goes black,\n"
+                 "         release TOP, keep holding HOME ~10s.")
+    else:
+        combo = ("Volume Up (tap) -> Volume Down (tap) -> hold Side until the\n"
+                 "         screen goes black -> keep holding Side, hold Volume Down\n"
+                 "         5s -> release Side, keep holding Volume Down ~10s.")
+    return f"""
+[!] THE ONLY MANUAL STEP: get the device into pwned DFU.
+
+    1) Connect the RP2350 board and the {TARGET_NAME} (USB-A -> Lightning).
     2) Enter DFU:
-         Volume Up (tap) -> Volume Down (tap) -> hold Side until the screen
-         goes black -> keep holding Side, hold Volume Down 5s ->
-         release Side, keep holding Volume Down ~10s.
+         {combo}
        Full instructions: pwnrd dfu
     3) Run your usbliter8 pwn flow until it reports PWND: usbliter8.
 
-    Leave the phone connected. pwnrd waits for the device, then does
+    Leave the device connected. pwnrd waits for it, then does
     everything else by itself: build/download the ramdisk, boot it,
     unlock + mount Data, write the flags, and reboot to iOS.
 """
@@ -436,39 +506,45 @@ def _dfu_countdown(seconds: int, repo: Path | None,
 
 
 def dfu_helper(timer: bool = True, repo: Path | None = None) -> None:
-    """Guided DFU entry: 5s ready, 5s hold Volume Down + Side, 10s Volume Down.
+    """Guided DFU entry: 5s ready, 5s hold power+button, 10s hold button.
 
     Starts looking for the device when 5 seconds are left in the last step.
+    Uses VOL DOWN/SIDE on Face ID phones and HOME/TOP on Home-button iPads.
     """
     interactive = timer and sys.stdin.isatty() and sys.stdout.isatty()
     if not interactive:
-        print(DFU_INSTRUCTIONS)
+        print(dfu_instructions_text())
         return
+
+    if has_home_button():
+        hold, keep, power = "HOME", "HOME", "TOP (Power)"
+    else:
+        hold, keep, power = "VOL DOWN", "VOL DOWN", "SIDE (Power)"
 
     print(_c("33", "DFU Mode Helper"))
     print("* If you already know how to enter DFU, you may do it right now.")
-    print("* The phone may reboot during this - that is expected; keep holding")
-    print("  VOL DOWN until the last countdown ends.")
+    print("* The device may reboot during this - that is expected; keep holding")
+    print(f"  {keep} until the last countdown ends.")
     if not repo:
         log("no ICH checkout found: counting down without DFU detection "
             "(pass --repo to enable it)", "warn")
 
     while True:
         if _dfu_device(repo) == "DFU":
-            log("the phone is already in DFU", "ok")
+            log("the device is already in DFU", "ok")
             return
         print()
         print("* Get ready ...")
         _dfu_countdown(5, repo)
-        print("* Hold VOL DOWN + SIDE (Power) ...")
+        print(f"* Hold {hold} + {power} ...")
         _dfu_countdown(5, repo)
-        print("* Release SIDE. Keep holding VOL DOWN ...")
+        print(f"* Release {power}. Keep holding {keep} ...")
         detected = _dfu_countdown(10, repo, poll_from=5)
         print()
         if not detected and repo and _dfu_device(repo) == "DFU":
             detected = True
         if detected:
-            log("done: the phone is in DFU", "ok")
+            log("done: the device is in DFU", "ok")
             log("now run your usbliter8 pwn flow", "info")
             return
         log("done: no DFU device seen", "warn")
@@ -525,7 +601,7 @@ def wait_for_pwned_dfu(repo: Path, timeout: int = 600, force: bool = False,
         return _validate_target(state, force)
 
     log("waiting for pwned DFU", "step")
-    print(WAIT_HELP, flush=True)
+    print(wait_help(), flush=True)
 
     deadline = time.time() + max(1, timeout)
     last_hint = None
@@ -584,33 +660,52 @@ def version_key(version: str) -> tuple:
     return tuple(parts + [0] * (3 - len(parts)))
 
 
-def sep_asset(version: str) -> Path:
-    return SEP_ASSET_DIR / f"sep-firmware-{version}.img4"
+def sep_asset(version: str, product: str | None = None) -> Path:
+    product = product or PRODUCT
+    if product == DEFAULT_PRODUCT:
+        return SEP_ASSET_DIR / f"sep-firmware-{version}.img4"
+    return SEP_ASSET_DIR / f"sep-firmware-{product}-{version}.img4"
 
 
-def sep_asset_versions() -> list:
+def sep_asset_versions(product: str | None = None) -> list:
+    product = product or PRODUCT
+    prefix = ("sep-firmware-" if product == DEFAULT_PRODUCT
+              else f"sep-firmware-{product}-")
     versions = []
-    for path in SEP_ASSET_DIR.glob("sep-firmware-*.img4"):
-        match = re.fullmatch(r"sep-firmware-(\d+(?:\.\d+){1,2})\.img4", path.name)
+    for path in SEP_ASSET_DIR.glob(prefix + "*.img4"):
+        match = re.fullmatch(re.escape(prefix) + r"(\d+(?:\.\d+){1,2})\.img4",
+                             path.name)
         if match and path.stat().st_size > 0:
             versions.append(match.group(1))
     return sorted(versions, key=version_key)
 
 
 def read_ios_cache() -> dict:
+    """product -> {version, build}; migrates the old flat format."""
     try:
         data = json.loads(IOS_CACHE.read_text())
-        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+    if not isinstance(data, dict):
+        return {}
+    devices = data.get("devices")
+    if isinstance(devices, dict):
+        return devices
+    if data.get("version"):
+        return {DEFAULT_PRODUCT: {"version": data["version"],
+                                  "build": data.get("build", "")}}
+    return {}
 
 
-def write_ios_cache(version: str, build: str | None = None) -> None:
+def write_ios_cache(version: str, build: str | None = None,
+                    product: str | None = None) -> None:
     if not version:
         return
+    product = product or PRODUCT
+    devices = read_ios_cache()
+    devices[product] = {"version": version, "build": build or ""}
     try:
-        IOS_CACHE.write_text(json.dumps({"version": version,
-                                         "build": build or ""}, indent=2) + "\n")
+        IOS_CACHE.write_text(json.dumps({"devices": devices}, indent=2) + "\n")
     except OSError as exc:
         log(f"could not save the detected iOS version: {exc}", "warn")
 
@@ -641,8 +736,26 @@ def _usb_candidates() -> list:
     return [None]
 
 
+def usb_ios_devices() -> list:
+    """Supported iDevices currently visible in iOS over usbmuxd."""
+    exe = shutil.which("ideviceinfo")
+    if not exe:
+        return []
+    devices = []
+    for udid in _usb_candidates():
+        product = _ideviceinfo(exe, udid, "ProductType")
+        if product not in SUPPORTED_TARGETS:
+            continue
+        version = _ideviceinfo(exe, udid, "ProductVersion")
+        build = _ideviceinfo(exe, udid, "BuildVersion")
+        if re.fullmatch(r"\d+(\.\d+){1,2}", version):
+            devices.append({"udid": udid, "product": product,
+                            "version": version, "build": build or None})
+    return devices
+
+
 def usb_target_udid() -> str | None:
-    """UDID of the connected iPhone 11, if it can be determined."""
+    """UDID of the connected target device, if it can be determined."""
     exe = shutil.which("ideviceinfo")
     if not exe:
         return None
@@ -658,7 +771,7 @@ def usb_ios_info() -> tuple | None:
     if not exe:
         return None
 
-    # Several iDevices can be plugged in; only trust the iPhone 11.
+    # Several iDevices can be plugged in; only trust the target device.
     for udid in _usb_candidates():
         if _ideviceinfo(exe, udid, "ProductType") != PRODUCT:
             continue
@@ -667,6 +780,29 @@ def usb_ios_info() -> tuple | None:
         if re.fullmatch(r"\d+(\.\d+){1,2}", version):
             return version, build or None
     return None
+
+
+def refresh_target(repo: Path) -> dict:
+    """Set PRODUCT/MODEL from the connected device (DFU first, then iOS)."""
+    global PRODUCT, MODEL, TARGET_NAME
+    state = {}
+    try:
+        state = device_state(repo)
+    except ToolError:
+        state = {}
+    product = state.get("PRODUCT")
+    model = state.get("MODEL")
+    if not product:
+        devices = usb_ios_devices()
+        if devices:
+            product = devices[0]["product"]
+            model = SUPPORTED_TARGETS[product][0]
+    if product:
+        PRODUCT = product
+        MODEL = model or SUPPORTED_TARGETS.get(
+            product, (DEFAULT_MODEL,))[0]
+        TARGET_NAME = SUPPORTED_TARGETS.get(product, (MODEL, product))[1]
+    return {"product": PRODUCT, "model": MODEL, "name": TARGET_NAME}
 
 
 def detect_ios_version(ios_version: str | None = None,
@@ -685,18 +821,18 @@ def detect_ios_version(ios_version: str | None = None,
             + (f" ({build})" if build else "") + " over USB", "ok")
         return version, build
 
-    cache = read_ios_cache()
+    cache = read_ios_cache().get(PRODUCT, {})
     if cache.get("version"):
         version = cache["version"]
         log(f"remembered installed iOS {version}"
             + (f" ({cache['build']})" if cache.get("build") else "")
-            + " from a previous run", "info")
+            + f" for {PRODUCT} from a previous run", "info")
         return version, cache.get("build") or ios_build
 
-    available = sep_asset_versions()
+    available = sep_asset_versions(PRODUCT)
     if interactive and sys.stdin.isatty():
         default = available[-1] if available else VERSION_2662
-        answer = input(f"iOS installed on the iPhone [{default}]: ").strip()
+        answer = input(f"iOS installed on the {TARGET_NAME} [{default}]: ").strip()
         return (answer or default), ios_build
     if available:
         version = available[-1]
@@ -704,13 +840,13 @@ def detect_ios_version(ios_version: str | None = None,
             f"iOS); assuming {version} from {sep_asset(version).name}", "warn")
         return version, ios_build
     die("could not detect the installed iOS version.\n"
-        "    Boot the phone into iOS and connect it once, pass --ios-version X.Y.Z,\n"
+        "    Boot the device into iOS and connect it once, pass --ios-version X.Y.Z,\n"
         "    or add a SEP asset for that version.")
 
 
 def ipsw_firmware(version: str | None = None, build: str | None = None) -> dict:
     try:
-        with urllib.request.urlopen(IPSWME_API, timeout=30) as response:
+        with urllib.request.urlopen(ipswme_api(), timeout=30) as response:
             data = json.load(response)
     except Exception as exc:
         raise ToolError(f"could not query ipsw.me: {exc}") from exc
@@ -737,10 +873,12 @@ def find_ramdisk_chain(repo: Path, version: str) -> Path | None:
 
 
 def ramdisk_chain_path(repo: Path, version: str) -> Path:
+    found = find_ramdisk_chain(repo, version)
+    if found:
+        return found
     if version_key(version) >= version_key(RAMDISK_FLOOR):
-        return repo / "bootchain" / CHAIN_2662
-    found = find_ramdisk_chain(repo, VERSION_260)
-    return found or repo / "bootchain" / f"{CHAIN_260_PREFIX}pending-ramdisk"
+        return repo / "bootchain" / f"{MODEL}-{VERSION_2662}-{BUILD_2662}-ramdisk"
+    return repo / "bootchain" / f"{MODEL}-{VERSION_260}-pending-ramdisk"
 
 
 def require_build_host() -> None:
@@ -1508,7 +1646,8 @@ def deploy(repo: Path, args) -> None:
     if not args.yes:
         confirm()
     log(SHORT_WARNING, "warn")
-    log(f"{APP} {VERSION} — one-command deploy for {PRODUCT} / {MODEL}", "step")
+    log(f"{APP} {VERSION} — one-command deploy for {TARGET_NAME} "
+        f"({PRODUCT} / {MODEL})", "step")
     log("the only manual step is pwned DFU — pwnrd does the rest", "info")
 
     wait = getattr(args, "wait_timeout", 600)
@@ -2204,7 +2343,7 @@ def menu(repo: Path, args) -> None:
         print()
         print(_c("35", f"{APP} {VERSION}"))
         state = device_state(repo)
-        line = f"  {PRODUCT} / {MODEL}"
+        line = f"  {TARGET_NAME}  ·  {PRODUCT} / {MODEL}"
         detail = " ".join(f"{k}={state[k]}" for k in ("MODE", "PWND")
                           if state.get(k))
         print(line + (f"  ·  {detail}" if detail else
@@ -2265,13 +2404,13 @@ def doctor(repo: Path) -> None:
         except ToolError as exc:
             log(str(exc), "err")
 
-    chain = repo / "bootchain" / CHAIN_2662
+    chain = ramdisk_chain_path(repo, VERSION_2662)
     if chain_ready(chain):
         staged = chain_sep_version(chain)
-        log(f"{CHAIN_2662}: OK"
+        log(f"{chain.name}: OK"
             + (f" (SEP: iOS {staged})" if staged else ""), "ok")
     else:
-        log(f"{CHAIN_2662}: missing/incomplete", "warn")
+        log(f"{chain.name}: missing/incomplete", "warn")
 
     chain260 = find_ramdisk_chain(repo, VERSION_260)
     if chain260:
@@ -2280,10 +2419,9 @@ def doctor(repo: Path) -> None:
         log(f"iOS {VERSION_260} ramdisk: not built yet "
             f"(built on demand for iOS < {RAMDISK_FLOOR})", "info")
 
-    assets = sep_asset_versions()
-    if assets:
-        for version in assets:
-            path = sep_asset(version)
+    asset_paths = sorted(SEP_ASSET_DIR.glob("sep-firmware-*.img4"))
+    if asset_paths:
+        for path in asset_paths:
             log(f"SEP asset {path.name}: OK "
                 f"({human_size(path.stat().st_size)}, "
                 f"{sha256(path)[:16]}...)", "ok")
@@ -2291,9 +2429,12 @@ def doctor(repo: Path) -> None:
         log("no SEP assets yet (run prepare with the phone running iOS once)", "warn")
 
     cache = read_ios_cache()
-    if cache.get("version"):
-        log(f"last detected iOS: {cache['version']}"
-            + (f" ({cache['build']})" if cache.get("build") else ""), "info")
+    entries = [f"{product}: {entry['version']}"
+               + (f" ({entry['build']})" if entry.get("build") else "")
+               for product, entry in sorted(cache.items())
+               if isinstance(entry, dict) and entry.get("version")]
+    if entries:
+        log("last detected iOS: " + ", ".join(entries), "info")
     else:
         log("no remembered iOS version yet (detected over USB or on first mount)",
             "info")
@@ -2427,7 +2568,8 @@ REQUIREMENTS
   - USB-A -> Lightning cable (recommended; USB-C adapters are flaky)
   - ICH_A12_plus_Ramdisk checkout containing build.sh / boot.sh / tools
   - Python 3.9+
-  - An iPhone 11 (iPhone12,1 / n104ap / CPID 0x8030) you own
+  - An iPhone 11 (iPhone12,1 / n104ap) you own, or experimentally an iPad
+    9th gen (iPad12,1 / j181ap) - same A13, different board/IM4M
   - A recent backup. THIS CAN BRICK THE PHONE.
 
 RISKS
@@ -2487,10 +2629,10 @@ STEP 2 — PICK THE RAMDISK + SEP FOR THE INSTALLED iOS
 
   Then back up the ramdisk chain's SEP and copy the matching one in:
 
-       cp bootchain/{CHAIN_2662}/sep-firmware.img4 \\
-          bootchain/{CHAIN_2662}/sep-firmware.img4.original
+       cp bootchain/<ramdisk-chain>/sep-firmware.img4 \\
+          bootchain/<ramdisk-chain>/sep-firmware.img4.original
        cp bootchain/n104ap-27.2.1-*/sep-firmware.img4 \\
-          bootchain/{CHAIN_2662}/sep-firmware.img4
+          bootchain/<ramdisk-chain>/sep-firmware.img4
 
   For a phone below 26.6.2 use the 26.0 chain as the ramdisk
   (./build.sh --version 26.0 --with-fw --kpf-set ios18) and do the same
@@ -2639,7 +2781,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--no-banner", action="store_true",
                         help="suppress the big warning banner")
     common.add_argument("--force", action="store_true",
-                        help="allow a non-iPhone-11 target (dangerous)")
+                        help="allow an unsupported target (dangerous)")
     common.add_argument("--wait-timeout", type=int, default=600,
                         help="seconds to wait for pwned DFU (default 600)")
     common.add_argument("--ios-version",
@@ -2832,6 +2974,12 @@ def main(argv: list[str]) -> int:
         return 0
     if not SUPPORTED_PLATFORM:
         die(f"unsupported platform: {sys.platform} (macOS and Linux are supported)")
+    repo = find_repo_optional(getattr(args, "repo", None))
+    if repo:
+        target = refresh_target(repo)
+        if target["product"] != DEFAULT_PRODUCT:
+            log(f"target: {target['name']} "
+                f"({target['product']} / {target['model']}) - EXPERIMENTAL", "warn")
     _clear_screen(scrollback=True)
     try:
         args.func(args)
