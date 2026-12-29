@@ -1,3 +1,5 @@
+**If your A13 device is on iOS 27.0-27.2.1, i recommend using terminus-based tools. (e.g. https://github.com/Ping-2o/lara-f2)
+
 # pwnrd
 
 `pwnrd` is a command line tool that boots an SSH ramdisk on an iPhone 11
