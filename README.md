@@ -1,4 +1,4 @@
-**If your A13 device is on iOS 27.0-27.2.1, i recommend using terminus-based tools. (e.g. https://github.com/Ping-2o/lara-f2)
+**If your A13 device is on iOS 27.0-27.2.1, i recommend using terminus-based tools. (e.g. https://github.com/Ping-2o/lara-f2)**
 
 # pwnrd
 
